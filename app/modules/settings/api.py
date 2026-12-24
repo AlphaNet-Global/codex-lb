@@ -79,6 +79,7 @@ from app.modules.settings.schemas import (
     UpstreamProxyEndpointCreateRequest,
     UpstreamProxyEndpointResponse,
     UpstreamProxyEndpointTestResponse,
+    UpstreamProxyEndpointUpdateRequest,
     UpstreamProxyPoolCreateRequest,
     UpstreamProxyPoolMemberRequest,
     UpstreamProxyPoolResponse,
@@ -398,15 +399,19 @@ async def get_upstream_proxy_admin(
     )
 
 
+def _validate_proxy_username(username: str | None) -> None:
+    if username is not None and ":" in username:
+        # Mirrors the resolver: a Basic user-id cannot encode a colon.
+        raise DashboardBadRequestError('Proxy usernames cannot contain ":"', code="invalid_proxy_username")
+
+
 @router.post("/upstream-proxy/endpoints", response_model=UpstreamProxyEndpointResponse)
 async def create_upstream_proxy_endpoint(
     payload: UpstreamProxyEndpointCreateRequest,
     _security_access=Depends(require_dashboard_permission(Permission.SECURITY_WRITE)),
     context: SettingsContext = Depends(get_settings_context),
 ) -> UpstreamProxyEndpointResponse:
-    if payload.username is not None and ":" in payload.username:
-        # Mirrors the resolver: a Basic user-id cannot encode a colon.
-        raise DashboardBadRequestError('Proxy usernames cannot contain ":"', code="invalid_proxy_username")
+    _validate_proxy_username(payload.username)
     encryptor = TokenEncryptor()
     row = ProxyEndpoint(
         name=payload.name,
@@ -419,6 +424,44 @@ async def create_upstream_proxy_endpoint(
     )
     context.session.add(row)
     await context.session.commit()
+    await context.session.refresh(row)
+    return _proxy_endpoint_response(row)
+
+
+@router.put("/upstream-proxy/endpoints/{endpoint_id}", response_model=UpstreamProxyEndpointResponse)
+async def update_upstream_proxy_endpoint(
+    endpoint_id: str,
+    payload: UpstreamProxyEndpointUpdateRequest,
+    _security_access=Depends(require_dashboard_permission(Permission.SECURITY_WRITE)),
+    context: SettingsContext = Depends(get_settings_context),
+) -> UpstreamProxyEndpointResponse:
+    _validate_proxy_username(payload.username)
+    # Serialize destination changes with password rotation on the same endpoint.
+    row = await context.session.get(ProxyEndpoint, endpoint_id, with_for_update=True)
+    if row is None:
+        raise DashboardBadRequestError("Proxy endpoint not found", code="proxy_endpoint_not_found")
+    if payload.password:
+        row.password_encrypted = TokenEncryptor().encrypt(payload.password)
+    elif payload.password is None and "password" in payload.model_fields_set:
+        # Only an explicit null clears credentials. Blank password inputs keep them.
+        row.password_encrypted = None
+    elif row.password_encrypted is not None and (row.scheme, row.host, row.port, row.username) != (
+        payload.scheme,
+        payload.host,
+        payload.port,
+        payload.username,
+    ):
+        raise DashboardBadRequestError(
+            "Replace or clear the saved password when changing the proxy destination or username.",
+            code="proxy_password_required",
+        )
+    row.name = payload.name
+    row.scheme = payload.scheme
+    row.host = payload.host
+    row.port = payload.port
+    row.username = payload.username
+    await context.session.commit()
+    await get_upstream_route_cache().invalidate()
     await context.session.refresh(row)
     return _proxy_endpoint_response(row)
 
@@ -680,6 +723,7 @@ def _proxy_endpoint_response(row: ProxyEndpoint) -> UpstreamProxyEndpointRespons
         port=row.port,
         username=row.username,
         is_active=row.is_active,
+        has_password=row.password_encrypted is not None,
         plaintext_credentials=sends_plaintext_credentials(
             row.scheme, has_credentials=row.username is not None or row.password_encrypted is not None
         ),

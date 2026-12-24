@@ -435,6 +435,7 @@ export const UpstreamProxyEndpointSchema = z.object({
   isActive: z.boolean(),
   // Credentials cross the LB-to-proxy hop unencrypted (http/socks5 with a
   // username or password); the endpoint list renders a warning.
+  hasPassword: z.boolean().optional(),
   plaintextCredentials: z.boolean().optional().default(false),
 });
 

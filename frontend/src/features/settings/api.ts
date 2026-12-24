@@ -56,6 +56,13 @@ export function createUpstreamProxyEndpoint(payload: unknown) {
   });
 }
 
+export function updateUpstreamProxyEndpoint(endpointId: string, payload: unknown) {
+  const validated = UpstreamProxyEndpointCreateRequestSchema.omit({ isActive: true }).parse(payload);
+  return put(`${UPSTREAM_PROXY_PATH}/endpoints/${encodeURIComponent(endpointId)}`, UpstreamProxyEndpointSchema, {
+    body: validated,
+  });
+}
+
 export function testUpstreamProxyEndpoint(endpointId: string) {
   return post(
     `${UPSTREAM_PROXY_PATH}/endpoints/${encodeURIComponent(endpointId)}/test`,

@@ -2711,3 +2711,68 @@ async def test_settings_api_rejects_raising_a_reuse_window_above_the_spool_reten
 
 
 # end R2 spool retention
+
+
+@pytest.mark.asyncio
+async def test_proxy_endpoint_edit_preserves_binding_and_protects_saved_password(async_client):
+    base = "/api/settings/upstream-proxy"
+    account_id = await _import_account(async_client, "acc-proxy-edit", "proxy-edit@example.com")
+    fields = {"name": "Office", "scheme": "https", "host": "proxy.test", "port": 443, "username": "operator"}
+    created = await async_client.post(f"{base}/endpoints", json={**fields, "password": "first-secret"})
+    endpoint_id = created.json()["id"]
+    url = f"{base}/endpoints/{endpoint_id}"
+    pool = await async_client.post(f"{base}/pools", json={"name": "Test pool", "endpointIds": [endpoint_id]})
+    pool_id = pool.json()["id"]
+    binding = await async_client.put(
+        f"{base}/accounts/{account_id}/binding", json={"poolId": pool_id, "isActive": True}
+    )
+    assert binding.status_code == 200
+    before = (await async_client.get(base)).json()
+    cache = settings_api_module.get_upstream_route_cache()
+    generation = cache.generation
+    renamed = await async_client.put(url, json={**fields, "name": "Renamed"})
+    assert renamed.status_code == 200
+    assert renamed.json()["hasPassword"] is True
+    assert "password" not in renamed.json()
+    assert cache.generation > generation
+    async with SessionLocal() as session:
+        row = await session.get(ProxyEndpoint, endpoint_id)
+        assert row and settings_api_module.resolve_proxy_endpoint(row).password == "first-secret"
+
+    for change in (
+        {"scheme": "http"},
+        {"port": 8443},
+        {"host": "other.test"},
+        {"host": "other.test", "password": ""},
+        {"username": "other"},
+    ):
+        denied = await async_client.put(url, json={**fields, **change})
+        assert denied.status_code == 400
+        assert denied.json()["error"]["code"] == "proxy_password_required"
+    invalid = await async_client.put(url, json={**fields, "username": "user:name", "password": "never-saved"})
+    assert invalid.status_code == 400
+    assert invalid.json()["error"]["code"] == "invalid_proxy_username"
+    assert "never-saved" not in invalid.text
+    assert (await async_client.get(base)).json()["endpoints"] == [renamed.json()]
+
+    replacement = {**fields, "host": "other.test", "port": 8443, "scheme": "socks5h", "username": "other"}
+    rotated = await async_client.put(url, json={**replacement, "password": "second-secret"})
+    assert rotated.status_code == 200
+    assert rotated.json()["id"] == endpoint_id
+    assert rotated.json()["plaintextCredentials"] is True
+    assert "second-secret" not in rotated.text
+    async with SessionLocal() as session:
+        row = await session.get(ProxyEndpoint, endpoint_id)
+        assert row and settings_api_module.resolve_proxy_endpoint(row).password == "second-secret"
+    cleared = await async_client.put(url, json={**replacement, "username": None, "password": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["hasPassword"] is False
+    assert cleared.json()["plaintextCredentials"] is False
+    after = await async_client.get(base)
+    assert "second-secret" not in after.text
+    assert after.json()["endpoints"] == [cleared.json()]
+    assert after.json()["pools"] == before["pools"]
+    assert after.json()["bindings"] == before["bindings"]
+    missing = await async_client.put(f"{base}/endpoints/missing", json=fields)
+    assert missing.status_code == 400
+    assert missing.json()["error"]["code"] == "proxy_endpoint_not_found"

@@ -10,7 +10,7 @@ function renderSettings(overrides: Partial<Parameters<typeof UpstreamProxySettin
     admin: createUpstreamProxyAdmin(),
     busy: false,
     onSaveSettings: vi.fn().mockResolvedValue(undefined),
-    onCreateEndpoint: vi.fn().mockResolvedValue(undefined),
+    onSaveEndpoint: vi.fn().mockResolvedValue(undefined),
     onTestEndpoint: vi.fn().mockResolvedValue({ endpointId: "ep_primary", ok: true }),
     onCreatePool: vi.fn().mockResolvedValue(undefined),
     onAddPoolMember: vi.fn().mockResolvedValue(undefined),
@@ -75,7 +75,7 @@ describe("UpstreamProxySettings", () => {
 
   it("saves routing toggles and creates endpoints from a dialog", async () => {
     const user = userEvent.setup();
-    const { onSaveSettings, onCreateEndpoint } = renderSettings();
+    const { onSaveSettings, onSaveEndpoint } = renderSettings();
 
     await user.click(screen.getByRole("switch", { name: "Enable upstream proxy routing" }));
     expect(onSaveSettings).toHaveBeenCalledWith({ upstreamProxyRoutingEnabled: true });
@@ -93,7 +93,7 @@ describe("UpstreamProxySettings", () => {
     await user.click(within(dialog).getByRole("button", { name: "Create endpoint" }));
 
     await waitFor(() => {
-      expect(onCreateEndpoint).toHaveBeenCalledWith({
+      expect(onSaveEndpoint).toHaveBeenCalledWith({
         name: "Backup proxy",
         scheme: "http",
         host: "backup.proxy.test",
@@ -107,6 +107,66 @@ describe("UpstreamProxySettings", () => {
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
+  });
+
+  it("edits the same endpoint and discards its stale connection result", async () => {
+    const user = userEvent.setup();
+    const { onSaveEndpoint } = renderSettings();
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    expect(await screen.findByText(/Connection ok/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByLabelText("Host")).toHaveValue("proxy-primary.test");
+    expect(dialog.getByLabelText("Username")).toHaveValue("operator");
+    expect(dialog.getByLabelText("Password")).toHaveValue("");
+    await user.type(dialog.getByLabelText("Name"), " renamed");
+    await user.click(dialog.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(onSaveEndpoint).toHaveBeenCalledWith({
+      name: "Primary proxy renamed", scheme: "http", host: "proxy-primary.test",
+      port: 8080, username: "operator", isActive: true,
+    }, "ep_primary");
+    expect(screen.queryByText(/Connection ok/)).not.toBeInTheDocument();
+  });
+
+  it.each(["replace", "clear"])("requires a password decision after changing the proxy host (%s)", async (mode) => {
+    const user = userEvent.setup();
+    const admin = createUpstreamProxyAdmin();
+    admin.endpoints[0]!.hasPassword = true;
+    const { onSaveEndpoint } = renderSettings({ admin });
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.type(dialog.getByLabelText("Host"), ".new");
+    await user.click(dialog.getByRole("button", { name: "Save" }));
+    expect(await dialog.findByText(/Enter a new password/)).toBeInTheDocument();
+    expect(onSaveEndpoint).not.toHaveBeenCalled();
+    if (mode === "clear") {
+      await user.click(dialog.getByRole("checkbox", { name: "Clear saved password" }));
+    } else {
+      await user.type(dialog.getByLabelText("Password"), "replacement");
+    }
+    await user.click(dialog.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSaveEndpoint).toHaveBeenCalledWith(
+      expect.objectContaining({ host: "proxy-primary.test.new", password: mode === "clear" ? null : "replacement" }),
+      "ep_primary",
+    ));
+  });
+
+  it("drops unsaved credentials on cancel and keeps create mode separate", async () => {
+    const user = userEvent.setup();
+    const { onSaveEndpoint } = renderSettings();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.type(screen.getByLabelText("Password"), "unsaved");
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Add endpoint" }));
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+    expect(screen.getByLabelText("Host")).toHaveValue("");
+    expect(onSaveEndpoint).not.toHaveBeenCalled();
+  });
+
+  it("hides editing without security write access", () => {
+    renderSettings({ canWriteEndpoint: false });
+    expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
   });
 
   it("creates pools and blocks duplicate member submissions", async () => {

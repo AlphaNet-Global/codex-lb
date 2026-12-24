@@ -86,7 +86,7 @@ export function SettingsPage() {
   // `canWrite` as well.
   const {
     upstreamProxyQuery,
-    createEndpointMutation,
+    saveEndpointMutation,
     createPoolMutation,
     addPoolMemberMutation,
     testEndpointMutation,
@@ -95,7 +95,7 @@ export function SettingsPage() {
   const settings = settingsQuery.data;
   const busy =
     updateSettingsMutation.isPending ||
-    createEndpointMutation.isPending ||
+    saveEndpointMutation.isPending ||
     createPoolMutation.isPending ||
     addPoolMemberMutation.isPending ||
     testEndpointMutation.isPending;
@@ -111,7 +111,7 @@ export function SettingsPage() {
     (settings ? settingsLoadError : null) ||
     getErrorMessageOrNull(upstreamProxyQuery.error) ||
     getErrorMessageOrNull(updateSettingsMutation.error) ||
-    getErrorMessageOrNull(createEndpointMutation.error) ||
+    getErrorMessageOrNull(saveEndpointMutation.error) ||
     getErrorMessageOrNull(createPoolMutation.error) ||
     getErrorMessageOrNull(addPoolMemberMutation.error) ||
     getErrorMessageOrNull(testEndpointMutation.error);
@@ -253,9 +253,9 @@ export function SettingsPage() {
                 <UpstreamProxySettings
                   admin={upstreamProxyQuery.data}
                   busy={controlsDisabled}
-                  canCreateEndpoint={canWriteSecurity}
+                  canWriteEndpoint={canWriteSecurity}
                   onSaveSettings={handleSave}
-                  onCreateEndpoint={(payload) => createEndpointMutation.mutateAsync(payload)}
+                  onSaveEndpoint={(payload, endpointId) => saveEndpointMutation.mutateAsync({ payload, endpointId })}
                   onTestEndpoint={(endpointId) => testEndpointMutation.mutateAsync(endpointId)}
                   onCreatePool={(payload) => createPoolMutation.mutateAsync(payload)}
                   onAddPoolMember={(poolId, payload) =>

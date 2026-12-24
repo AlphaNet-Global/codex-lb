@@ -426,13 +426,16 @@ class ModelContextWindowOverrideUpsertRequest(DashboardModel):
 # end M4 model catalogue
 
 
-class UpstreamProxyEndpointCreateRequest(DashboardModel):
+class UpstreamProxyEndpointUpdateRequest(DashboardModel):
     name: str = Field(min_length=1, max_length=128)
     scheme: str = Field(pattern=r"^(http|https|socks5|socks5h)$")
     host: str = Field(min_length=1, max_length=255)
     port: int = Field(ge=1, le=65535)
     username: str | None = Field(default=None, max_length=255)
-    password: str | None = Field(default=None, max_length=1024)
+    password: str | None = Field(default=None, max_length=1024, repr=False)
+
+
+class UpstreamProxyEndpointCreateRequest(UpstreamProxyEndpointUpdateRequest):
     is_active: bool = True
 
 
@@ -444,6 +447,7 @@ class UpstreamProxyEndpointResponse(DashboardModel):
     port: int
     username: str | None
     is_active: bool
+    has_password: bool
     # Credentials cross the LB-to-proxy hop unencrypted (http/socks5/socks5h
     # with a username or password); the dashboard renders a warning.
     plaintext_credentials: bool = False
