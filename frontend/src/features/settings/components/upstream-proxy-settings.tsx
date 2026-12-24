@@ -5,11 +5,12 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { ProxyEndpointCreateDialog } from "@/features/settings/components/proxy-endpoint-create-dialog";
+import { ProxyEndpointDialog } from "@/features/settings/components/proxy-endpoint-dialog";
 import { ProxyPoolCreateDialog } from "@/features/settings/components/proxy-pool-create-dialog";
 import { ProxyPoolMemberDialog } from "@/features/settings/components/proxy-pool-member-dialog";
 import type { SettingsUpdateRequest, UpstreamProxyAdmin } from "@/features/settings/schemas";
 import type {
+  UpstreamProxyEndpoint,
   UpstreamProxyEndpointCreateRequest,
   UpstreamProxyEndpointTestResponse,
   UpstreamProxyPoolCreateRequest,
@@ -23,9 +24,9 @@ export type UpstreamProxySettingsProps = {
   admin: UpstreamProxyAdmin;
   busy: boolean;
   onSaveSettings: (payload: SettingsUpdateRequest) => Promise<void>;
-  /** Endpoint creation is a security setting (`POST …/endpoints` needs `security:write`). */
-  canCreateEndpoint?: boolean;
-  onCreateEndpoint: (payload: UpstreamProxyEndpointCreateRequest) => Promise<unknown>;
+  /** Creating or editing a proxy endpoint requires security:write. */
+  canWriteEndpoint?: boolean;
+  onSaveEndpoint: (payload: UpstreamProxyEndpointCreateRequest, endpointId?: string) => Promise<unknown>;
   onTestEndpoint: (endpointId: string) => Promise<UpstreamProxyEndpointTestResponse>;
   onCreatePool: (payload: UpstreamProxyPoolCreateRequest) => Promise<unknown>;
   onAddPoolMember: (poolId: string, payload: UpstreamProxyPoolMemberRequest) => Promise<unknown>;
@@ -35,14 +36,14 @@ export function UpstreamProxySettings({
   admin,
   busy,
   onSaveSettings,
-  canCreateEndpoint = true,
-  onCreateEndpoint,
+  canWriteEndpoint = true,
+  onSaveEndpoint,
   onTestEndpoint,
   onCreatePool,
   onAddPoolMember,
 }: UpstreamProxySettingsProps) {
   const { t } = useTranslation();
-  const endpointDialog = useDialogState();
+  const endpointDialog = useDialogState<{ endpoint?: UpstreamProxyEndpoint }>();
   const poolDialog = useDialogState();
   const memberDialog = useDialogState();
   const [testingEndpointId, setTestingEndpointId] = useState<string | null>(null);
@@ -122,8 +123,8 @@ export function UpstreamProxySettings({
             type="button"
             size="sm"
             className="h-8 gap-1.5 text-xs"
-            disabled={busy || !canCreateEndpoint}
-            onClick={() => endpointDialog.show()}
+            disabled={busy || !canWriteEndpoint}
+            onClick={() => endpointDialog.show({})}
           >
             <Plus className="h-3.5 w-3.5" />
 	            {t("upstreamProxy.actions.addEndpoint")}
@@ -168,7 +169,7 @@ export function UpstreamProxySettings({
                   return (
                     <div key={endpoint.id} className="space-y-1 rounded-md bg-muted/50 px-2.5 py-1.5 text-xs">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="min-w-0">
+                        <span className="min-w-0 flex-1 break-all">
                           <span className="font-medium text-foreground">{endpoint.name}</span>
                           <span className="text-muted-foreground">
                             {" "}
@@ -176,6 +177,18 @@ export function UpstreamProxySettings({
                             {endpoint.host}:{endpoint.port}
                           </span>
                         </span>
+                        {canWriteEndpoint ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 shrink-0 px-2 text-xs"
+                            disabled={busy || testingEndpointId !== null}
+                            onClick={() => endpointDialog.show({ endpoint })}
+                          >
+                            {t("common.actions.edit")}
+                          </Button>
+                        ) : null}
                         <Button
                           type="button"
                           size="sm"
@@ -259,11 +272,21 @@ export function UpstreamProxySettings({
         </div>
       </div>
 
-      <ProxyEndpointCreateDialog
+      <ProxyEndpointDialog
         open={endpointDialog.open}
         busy={busy}
         onOpenChange={endpointDialog.onOpenChange}
-        onSubmit={onCreateEndpoint}
+        endpoint={endpointDialog.data?.endpoint}
+        onSubmit={async (payload) => {
+          const id = endpointDialog.data?.endpoint?.id;
+          if (!id) return onSaveEndpoint(payload);
+          await onSaveEndpoint(payload, id);
+          setEndpointTestResults((current) => {
+            const next = { ...current };
+            delete next[id];
+            return next;
+          });
+        }}
       />
       <ProxyPoolCreateDialog
         open={poolDialog.open}

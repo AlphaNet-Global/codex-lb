@@ -215,7 +215,7 @@ describe("SettingsPage", () => {
         data: upstreamAdmin,
         error: null,
       },
-      createEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
+      saveEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       createPoolMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       addPoolMemberMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       testEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
@@ -289,7 +289,7 @@ describe("SettingsPage", () => {
     useAuthStore.setState({ permissions: OPERATOR_PERMISSIONS });
     useUpstreamProxyAdminMock.mockReturnValue({
       upstreamProxyQuery: { data: createUpstreamProxyAdmin(), error: null },
-      createEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
+      saveEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       createPoolMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       addPoolMemberMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       testEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
@@ -305,7 +305,7 @@ describe("SettingsPage", () => {
 
     expect(firewallSectionMock).toHaveBeenCalledWith(expect.objectContaining({ disabled: true }));
     expect(upstreamProxySettingsMock).toHaveBeenCalledWith(
-      expect.objectContaining({ busy: false, canCreateEndpoint: false }),
+      expect.objectContaining({ busy: false, canWriteEndpoint: false }),
     );
     expect(modelSourcesSettingsMock).toHaveBeenCalledWith(expect.objectContaining({ disabled: false }));
   });
@@ -332,7 +332,7 @@ describe("SettingsPage", () => {
     // case is covered separately below.
     useUpstreamProxyAdminMock.mockReturnValue({
       upstreamProxyQuery: { data: undefined, error: null },
-      createEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
+      saveEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       createPoolMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       addPoolMemberMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       testEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
@@ -372,7 +372,7 @@ describe("SettingsPage", () => {
     // session is still returned by the hook and must not reach the card.
     useUpstreamProxyAdminMock.mockReturnValue({
       upstreamProxyQuery: { data: createUpstreamProxyAdmin(), error: null },
-      createEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
+      saveEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       createPoolMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       addPoolMemberMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
       testEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },

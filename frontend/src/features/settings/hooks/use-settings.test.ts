@@ -7,6 +7,7 @@ import {
   useSettings,
   useTelemetryConsent,
   useTelemetryPreview,
+  useUpstreamProxyAdmin,
 } from "@/features/settings/hooks/use-settings";
 
 function createTestQueryClient(): QueryClient {
@@ -57,6 +58,23 @@ describe("useSettings", () => {
     await waitFor(() => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["settings", "detail"] });
     });
+  });
+});
+
+describe("useUpstreamProxyAdmin", () => {
+  it("refreshes the existing endpoint after a credential change without returning its password", async () => {
+    const { result } = renderHook(() => useUpstreamProxyAdmin(), {
+      wrapper: createWrapper(createTestQueryClient()),
+    });
+    await waitFor(() => expect(result.current.upstreamProxyQuery.isSuccess).toBe(true));
+    const endpoint = result.current.upstreamProxyQuery.data!.endpoints[0]!;
+    const saved = await result.current.saveEndpointMutation.mutateAsync({
+      endpointId: endpoint.id,
+      payload: { ...endpoint, name: "Rotated", password: "new-password" },
+    });
+    expect(saved).toMatchObject({ id: endpoint.id, hasPassword: true });
+    expect(saved).not.toHaveProperty("password");
+    await waitFor(() => expect(result.current.upstreamProxyQuery.data!.endpoints).toEqual([saved]));
   });
 });
 

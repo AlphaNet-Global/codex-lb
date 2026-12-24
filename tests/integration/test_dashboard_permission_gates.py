@@ -178,6 +178,13 @@ async def test_security_boundary_mutations_require_security_write(
         Permission.SECURITY_WRITE,
     )
     _assert_permission_required(
+        await async_client.put(
+            "/api/settings/upstream-proxy/endpoints/missing",
+            json={"name": "Egress", "scheme": "https", "host": "proxy.internal", "port": 8443},
+        ),
+        Permission.SECURITY_WRITE,
+    )
+    _assert_permission_required(
         await async_client.post("/api/dashboard-auth/guest/password", json={"password": "guest-secret-1"}),
         Permission.SECURITY_WRITE,
     )

@@ -17,6 +17,7 @@ import {
   testUpstreamProxyEndpoint,
   updateSettings,
   updateTelemetryConsent,
+  updateUpstreamProxyEndpoint,
 } from "@/features/settings/api";
 import type { SettingsUpdateRequest } from "@/features/settings/schemas";
 import type {
@@ -132,15 +133,18 @@ export function useUpstreamProxyAdmin(options?: { enabled?: boolean }) {
     refetch: refetchUpstreamProxy,
   };
 
-  const createEndpointMutation = useMutation({
-    mutationFn: (payload: UpstreamProxyEndpointCreateRequest) => createUpstreamProxyEndpoint(payload),
-    onSuccess: () => {
-      toast.success(t("upstreamProxy.toasts.endpointCreated"));
+  const saveEndpointMutation = useMutation({
+    mutationFn: ({ payload, endpointId }: { payload: UpstreamProxyEndpointCreateRequest; endpointId?: string }) =>
+      endpointId ? updateUpstreamProxyEndpoint(endpointId, payload) : createUpstreamProxyEndpoint(payload),
+    onSuccess: (_, { endpointId }) => {
+      toast.success(t(endpointId ? "upstreamProxy.toasts.endpointUpdated" : "upstreamProxy.toasts.endpointCreated"));
       void queryClient.invalidateQueries({ queryKey: ["settings", "upstream-proxy"] });
       void queryClient.invalidateQueries({ queryKey: ["settings", "detail"] });
     },
-    onError: (error: Error) => {
-      toast.error(error.message || t("upstreamProxy.toasts.endpointCreateFailed"));
+    onError: (error: Error, { endpointId }) => {
+      toast.error(
+        error.message || t(endpointId ? "upstreamProxy.toasts.endpointUpdateFailed" : "upstreamProxy.toasts.endpointCreateFailed"),
+      );
     },
   });
 
@@ -198,7 +202,7 @@ export function useUpstreamProxyAdmin(options?: { enabled?: boolean }) {
 
   return {
     upstreamProxyQuery,
-    createEndpointMutation,
+    saveEndpointMutation,
     createPoolMutation,
     addPoolMemberMutation,
     testEndpointMutation,

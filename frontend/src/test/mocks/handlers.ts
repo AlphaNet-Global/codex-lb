@@ -1,6 +1,7 @@
 import { HttpResponse, http } from "msw";
 import { z } from "zod";
 
+import { UpstreamProxyEndpointCreateRequestSchema } from "@/features/settings/schemas";
 import type { InviteDescription } from "@/features/auth/schemas";
 import type { DashboardRole, DashboardUser } from "@/features/access/api";
 import type { AuditEntry, AuthProvider, RoleMapping, ScimToken } from "@/features/organisation/api";
@@ -1398,6 +1399,7 @@ export const handlers = [
       port: payload.port,
       username: payload.username ?? null,
       isActive: payload.isActive ?? true,
+      hasPassword: Boolean(payload.password),
       // Mirrors the server: credentials on http/socks5 cross the proxy hop unencrypted.
       plaintextCredentials:
         payload.scheme !== "https" && (payload.username != null || payload.password != null),
@@ -1406,6 +1408,21 @@ export const handlers = [
       ...state.upstreamProxyAdmin,
       endpoints: [...state.upstreamProxyAdmin.endpoints, endpoint],
     };
+    return HttpResponse.json(endpoint);
+  }),
+
+  http.put("/api/settings/upstream-proxy/endpoints/:endpointId", async ({ params, request }) => {
+    const endpoint = state.upstreamProxyAdmin.endpoints.find((item) => item.id === params.endpointId);
+    const payload = await parseJsonBody(request, UpstreamProxyEndpointCreateRequestSchema.omit({ isActive: true }));
+    if (!endpoint || !payload) {
+      return HttpResponse.json({ error: { code: "invalid_proxy_endpoint", message: "Invalid proxy endpoint" } }, { status: 400 });
+    }
+    const { password, ...fields } = payload;
+    const hasPassword = password === null ? false : Boolean(password || endpoint.hasPassword);
+    Object.assign(endpoint, fields, {
+      hasPassword,
+      plaintextCredentials: fields.scheme !== "https" && Boolean(fields.username || hasPassword),
+    });
     return HttpResponse.json(endpoint);
   }),
 
