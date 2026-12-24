@@ -5617,10 +5617,9 @@ proxy-injected anchor requests whose captured fresh body is replay-safe. The
 client MUST receive the normal upstream stream for that fresh turn and MUST NOT
 receive a bridge-specific recovery error.
 
-When the request is bound to a client-provided anchor that cannot be safely
-replayed as a fresh turn, the proxy MUST return the same OpenAI-compatible
-`previous_response_not_found` error shape and HTTP status used by the existing
-previous-response-not-found path. The proxy MUST NOT expose a
+When that idle or cooldown recovery path cannot safely replay a client-provided
+anchor as a fresh turn, the proxy MUST return the existing OpenAI-compatible
+`previous_response_not_found` error shape and HTTP status. The proxy MUST NOT expose a
 `bridge_continuity_recovery_required` code to clients. The proxy MUST keep the
 existing retryable `stream_idle_timeout` semantics when the durable owner is
 current and the failure is ordinary transient upstream silence.
@@ -5643,9 +5642,9 @@ current and the failure is ordinary transient upstream silence.
 
 - **GIVEN** a request is bound to a client-provided durable previous-response
   anchor
-- **AND** that durable row belongs to a dead owner
+- **AND** the row's owner instance, process epoch, or lease is no longer current
 - **AND** the payload does not have a safe fresh-turn replay proof
-- **WHEN** the bridge must fail closed
+- **WHEN** the bridge must fail closed on the idle or cooldown recovery path
 - **THEN** the client receives the standard `previous_response_not_found`
   error shape for `previous_response_id`
 - **AND** HTTP error collection uses the standard previous-response-not-found
@@ -11031,7 +11030,7 @@ For an eligible replay, the service MUST remove `previous_response_id`, strip ev
 
 #### Scenario: Retained request contains account-scoped state
 
-- **GIVEN** a full resend contains a conversation or prompt handle, compaction, encrypted content outside an omitted reasoning item, an opaque account-scoped file/container/vector handle, a nonportable file scheme, hosted or MCP call or tool-choice state, an unknown call type, or an unmatched tool output
+- **GIVEN** a full resend contains a conversation or prompt handle, compaction, encrypted content that remains after the replay projection, an opaque account-scoped file/container/vector handle, a nonportable file scheme, hosted or MCP call or tool-choice state, an unknown call type, or an unmatched tool output
 - **WHEN** its required owner is unavailable
 - **THEN** the request fails with `previous_response_owner_unavailable`
 - **AND** none of that state is sent to another account
@@ -11070,6 +11069,41 @@ For an eligible replay, the service MUST remove `previous_response_id`, strip ev
 - **WHEN** any part of a response has become downstream-visible
 - **THEN** the service does not replay the request on another account
 - **AND** it terminates through the existing partial-output failure contract
+
+### Requirement: Verified replay keeps plaintext client tool calls without encrypted copies
+
+For verified HTTP bridge full resends after owner loss, the projection MUST remove a nonblank `encrypted_content` string from completed direct `function_call` or `custom_tool_call` items with nonblank call IDs, names, and plaintext arguments or input. It MUST preserve the plaintext call and its matching output and apply the existing replay checks. Encrypted content on other retained items MUST continue to block replay.
+
+#### Scenario: An exhausted owner has returned encrypted copies of client tool calls
+
+- **GIVEN** account A owns the continuation and the HTTP bridge verifies the incoming full resend against its stored history
+- **AND** completed direct function and custom tool calls contain plaintext invocations and matching self-contained results alongside encrypted copies of the calls
+- **WHEN** selection reports the required owner unavailable before the turn becomes visible
+- **THEN** a permitted replacement receives the full projected history once with the calls and results preserved and the encrypted copies omitted
+- **AND** the next continuation can use the replacement's response
+
+#### Scenario: Encrypted call is missing plaintext state or a matching output
+
+- **GIVEN** a resend contains encrypted call state without a completed plaintext client call and its matching output
+- **WHEN** the required owner is unavailable
+- **THEN** the request fails closed without dispatch to another account
+
+### Requirement: Nonportable owner recovery explains how to continue
+
+After rejecting a verified-prefix full resend for account-scoped input, the HTTP bridge MUST use its pre-visible `502 previous_response_owner_unavailable` message to explain that the turn cannot move and advise waiting for the owner or starting a new thread from a conversation fork. The message MUST omit account identity, reset time, and rejected input. Status, code, retry metadata, and dispatch rules MUST be preserved. This refusal MUST preserve the client anchor.
+
+#### Scenario: An unavailable owner has nonportable retained history
+
+- **GIVEN** a full resend matches the unavailable owner's durable prefix and contains state that fails the account-neutral input check
+- **WHEN** the HTTP bridge returns `previous_response_owner_unavailable`
+- **THEN** its message offers waiting for owner availability or starting a new thread from a fork
+- **AND** the request is not dispatched to another account
+
+#### Scenario: Delta-only follow-up cannot carry history
+
+- **GIVEN** the client sends only a continuation delta for an unavailable owner
+- **WHEN** the HTTP bridge returns `previous_response_owner_unavailable`
+- **THEN** it preserves the existing error message for this case
 
 ### Requirement: Verified replay continuity remains task-specific and fenced
 
@@ -11545,3 +11579,39 @@ For an eligible pre-response HTTP-bridge attempt, the proxy MUST count a `respon
 #### Scenario: Existing attempt exclusions
 - **WHEN** a reason-only stream failure belongs to an attempt excluded by existing circuit eligibility or duplicate guards
 - **THEN** the terminal does not add a circuit failure
+
+### Requirement: Retry health preserves upstream quota reset evidence
+
+When HTTP bridge or direct WebSocket retry handling records a rate-limit or
+quota failure, the service MUST retain valid upstream `resets_at` and
+`resets_in_seconds` evidence for account-health settlement. Deferred keyed
+health MUST retain the evidence until API-key reservation settlement completes.
+Existing reset validation, missing-metadata fallbacks, required account
+ownership, and replay safety requirements MUST remain enforced.
+
+#### Scenario: A long reset permits existing owner retirement
+
+- **GIVEN** a hard-affinity HTTP bridge owner receives a usage-limit rejection with a reset beyond the next request's recovery budget
+- **WHEN** retry handling records that owner's health
+- **THEN** the stored reset reflects the upstream deadline
+- **AND** a later eligible request can use existing owner retirement and continue on a healthy replacement
+- **AND** an explicit client anchor or a file pin does not authorize cross-account dispatch
+
+#### Scenario: Keyed retry retains reset evidence until settlement
+
+- **WHEN** a retryable upstream error with absolute or relative reset metadata arrives for a request with an unsettled API-key reservation
+- **THEN** the deferred health penalty retains that metadata
+- **AND** account health is written only after reservation settlement
+- **AND** a relative reset is measured from receipt of the error, with a valid absolute reset taking precedence
+- **AND** settlement at or after that deadline MUST NOT reapply the expired rate-limit or quota penalty
+
+#### Scenario: Direct WebSocket retries retain equivalent evidence
+
+- **WHEN** a direct WebSocket pre-created retry or accepted output-free replay records upstream account health
+- **THEN** it retains the parsed reset metadata from the original error frame
+- **AND** existing file ownership and client-anchor restrictions remain enforced
+
+#### Scenario: Invalid reset metadata retains fallback behavior
+
+- **WHEN** an upstream limit error omits reset metadata or supplies invalid values, including JSON booleans
+- **THEN** existing Retry-After or fallback cooldown behavior applies without a secondary parsing failure

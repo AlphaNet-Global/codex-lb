@@ -72,6 +72,7 @@ from app.modules.proxy.affinity import _codex_session_selection_key
 from app.modules.proxy.durable_bridge_repository import DurableBridgeRepository
 from app.modules.proxy.http_bridge_event_batcher import TerminalOperationEventAppendResult
 from app.modules.proxy.load_balancer import (
+    CONTINUITY_OWNER_POLICY_CONFLICT,
     CONTINUITY_OWNER_UNAVAILABLE,
     AccountSelection,
     CatalogOmissionQuotaAdmission,
@@ -3213,10 +3214,12 @@ async def test_v1_responses_http_bridge_replayed_turn_state_alias_preserves_owne
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("peer_outcome", ["completed", "retired", "unreachable"])
 async def test_v1_responses_forwards_hard_continuation_with_canonical_prompt_cache_key(
     async_client,
     app_instance,
     monkeypatch: pytest.MonkeyPatch,
+    peer_outcome: str,
 ) -> None:
     _install_bridge_settings_with_limits(
         monkeypatch,
@@ -3264,6 +3267,32 @@ async def test_v1_responses_forwards_hard_continuation_with_canonical_prompt_cac
         lease_ttl_seconds=60.0,
     )
 
+    if peer_outcome == "unreachable":
+        async with SessionLocal() as session:
+            await session.execute(update(Account).where(Account.id == account_id).values(status=AccountStatus.PAUSED))
+            await session.commit()
+
+    local_rebinds = 0
+    original_get_or_create = service._get_or_create_http_bridge_session
+
+    async def get_or_create(*args, **kwargs):
+        nonlocal local_rebinds
+        if not kwargs["allow_forward_to_owner"]:
+            local_rebinds += 1
+            if peer_outcome == "retired":
+                pytest.fail("a terminal peer 404 must not trigger local rebind")
+            if peer_outcome == "unreachable":
+                assert kwargs["preferred_account_id"] == account_id
+                raise proxy_module.ProxyResponseError(
+                    502,
+                    proxy_module.openai_error(
+                        "previous_response_owner_unavailable", "Previous response owner account is unavailable."
+                    ),
+                )
+        return await original_get_or_create(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
+
     class Ring:
         async def list_active(self, *, require_endpoint: bool = False) -> list[str]:
             assert require_endpoint is True
@@ -3279,6 +3308,25 @@ async def test_v1_responses_forwards_hard_continuation_with_canonical_prompt_cac
         *, owner_forward: proxy_module._HTTPBridgeOwnerForward, **_kwargs: Any
     ) -> AsyncGenerator[str, None]:
         forwarded.append(owner_forward)
+        if peer_outcome == "retired":
+            error = proxy_module.ProxyResponseError(
+                404,
+                proxy_module.openai_error(
+                    "bridge_previous_response_not_found",
+                    "The account that owns this conversation is no longer available; "
+                    "resend the full conversation history or start a new conversation.",
+                ),
+            )
+            raise http_bridge_owner_forwarding_module._OwnerForwardRequestError(
+                error, outcome=http_bridge_owner_forwarding_module._OwnerForwardOutcome.RECEIVER_REJECTED
+            )
+        if peer_outcome == "unreachable":
+            error = proxy_module.ProxyResponseError(
+                503, proxy_module.openai_error("bridge_owner_unreachable", "Peer connection failed.")
+            )
+            raise http_bridge_owner_forwarding_module._OwnerForwardRequestError(
+                error, outcome=http_bridge_owner_forwarding_module._OwnerForwardOutcome.NOT_DISPATCHED
+            )
         yield proxy_module.format_sse_event(
             {
                 "type": "response.completed",
@@ -3299,10 +3347,9 @@ async def test_v1_responses_forwards_hard_continuation_with_canonical_prompt_cac
         fake_forward_http_bridge_request_to_owner,
     )
     try:
-        events = await _collect_sse_events(
-            async_client,
+        response = await async_client.post(
             "/v1/responses",
-            json_body={
+            json={
                 "model": "gpt-5.1",
                 "instructions": "Return exactly OK.",
                 "input": "continue",
@@ -3315,7 +3362,19 @@ async def test_v1_responses_forwards_hard_continuation_with_canonical_prompt_cac
     finally:
         service._ring_membership = original_ring
 
-    assert events[-1]["type"] == "response.completed"
+    if peer_outcome != "completed":
+        assert response.status_code == 404, response.text
+        assert response.json()["error"]["code"] == "bridge_previous_response_not_found"
+    else:
+        assert response.status_code == 200, response.text
+        assert any(
+            event.get("type") == "response.completed"
+            and isinstance(completed_response := event.get("response"), dict)
+            and completed_response.get("id") == "resp_forwarded_complete"
+            for block in response.text.split("\n\n")
+            if (event := proxy_module.parse_sse_data_json(block)) is not None
+        ), response.text
+    assert local_rebinds == int(peer_outcome == "unreachable")
     assert len(forwarded) == 1
     assert forwarded[0].owner_instance == "instance-a"
     assert forwarded[0].owner_endpoint == "http://instance-a"
@@ -9030,18 +9089,249 @@ async def test_v1_responses_http_bridge_resumes_a_thread_whose_owner_was_retired
 
 
 @pytest.mark.asyncio
-async def test_v1_responses_http_bridge_rebinds_immediately_when_the_owner_cannot_return(
+@pytest.mark.parametrize("follow_up_model", ["gpt-5.1", "gpt-5.4"])
+async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_as_not_found(
+    async_client,
+    app_instance,
+    monkeypatch,
+    caplog,
+    follow_up_model,
+):
+    """The tail #1707 leaves behind: a client-supplied anchor on a dead owner.
+
+    The proxy can drop an anchor it injected itself and rebind. It cannot drop
+    one the client sent — that names upstream state on the unavailable account.
+    Production answered this with 502 "retry later", which is untrue for an
+    owner that is not coming back, and clients answered *that* with a retry
+    burst. Report the anchor as not found instead, which is true and which
+    clients already recover from by re-sending without it.
+    """
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_dead_anchor_owner",
+        "http-bridge-dead-anchor-owner@example.com",
+    )
+    healthy_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_dead_anchor_other",
+        "http-bridge-dead-anchor-other@example.com",
+    )
+    owner_account = await _get_account(owner_account_id)
+    healthy_account = await _get_account(healthy_account_id)
+    selected_seed = False
+    upstreams: list[tuple[str | None, _ClosingBridgeUpstreamWebSocket]] = []
+
+    def sent_frames() -> list[tuple[str | None, dict[str, Any]]]:
+        return [
+            (account_header, json.loads(frame)) for account_header, socket in upstreams for frame in socket.sent_text
+        ]
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        nonlocal selected_seed
+        del self, deadline
+        preferred_account_id = cast(str | None, kwargs.get("preferred_account_id"))
+        if preferred_account_id == owner_account.id:
+            return AccountSelection(
+                account=None,
+                error_message="No available accounts",
+                error_code=CONTINUITY_OWNER_UNAVAILABLE,
+            )
+        account = healthy_account if selected_seed else owner_account
+        selected_seed = True
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers, access_token, account_id_header, *, base_url=None, session=None
+    ):
+        del headers, access_token, base_url, session
+        # A fresh socket per connect: a shared one is already closed by the
+        # time a later turn connects, and its reader failure would mask the
+        # error this test is about.
+        upstream = _ClosingBridgeUpstreamWebSocket()
+        upstreams.append((account_id_header, upstream))
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    thread_headers = {"session_id": "session-dead-anchor", "thread-id": "thread-dead-anchor"}
+    first_events = await asyncio.wait_for(
+        _collect_sse_events(
+            async_client,
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json_body={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "hello",
+                "prompt_cache_key": "http-bridge-dead-anchor",
+                "stream": True,
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    first_anchor = next(event["response"]["id"] for event in first_events if event.get("type") == "response.created")
+    seed_frames = sent_frames()
+    ((seed_account, seed_frame),) = seed_frames
+    assert seed_account == owner_account.chatgpt_account_id
+    assert seed_frame["type"] == "response.create"
+
+    deadline = time.monotonic() + _TEST_SYNC_TIMEOUT_SECONDS
+    owned: list[HttpBridgeSessionRecord] = []
+    while time.monotonic() < deadline:
+        async with SessionLocal() as session:
+            owned = list(
+                (
+                    await session.execute(
+                        select(HttpBridgeSessionRecord).where(HttpBridgeSessionRecord.account_id == owner_account.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if owned:
+            break
+        await asyncio.sleep(0.05)
+    assert owned, "the first turn did not persist a durable bridge row"
+
+    service = get_proxy_service_for_app(app_instance)
+    async with service._http_bridge_lock:
+        service._http_bridge_sessions.clear()
+    async with SessionLocal() as session:
+        await session.execute(update(Account).where(Account.id == owner_account.id).values(status=AccountStatus.PAUSED))
+        await session.commit()
+
+    if follow_up_model != "gpt-5.1":
+        # Supply the model-transition creation result explicitly. The real
+        # same-model case exercises the in-process account selector.
+        async def model_transition_owner_unavailable(*_args, **kwargs):
+            assert kwargs["preferred_account_id"] == owner_account.id
+            assert kwargs["preferred_account_has_continuity_provenance"] is True
+            assert kwargs["durable_lookup"] is None
+            raise proxy_module.ProxyResponseError(
+                502,
+                proxy_module.openai_error(
+                    "previous_response_owner_unavailable", "Previous response owner account is unavailable."
+                ),
+            )
+
+        with monkeypatch.context() as transition_patch:
+            transition_patch.setattr(service, "_get_or_create_http_bridge_session", model_transition_owner_unavailable)
+            transition_response = await async_client.post(
+                "/backend-api/codex/responses",
+                headers=thread_headers,
+                json={
+                    "model": follow_up_model,
+                    "instructions": "Return exactly OK.",
+                    "input": "continue",
+                    "prompt_cache_key": "http-bridge-dead-anchor",
+                    "previous_response_id": first_anchor,
+                },
+            )
+        assert transition_response.status_code == 404, transition_response.text
+        assert transition_response.json()["error"]["code"] == "bridge_previous_response_not_found"
+        assert sent_frames() == seed_frames
+        return
+
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    second = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": follow_up_model,
+                "instructions": "Return exactly OK.",
+                "input": "continue",
+                "prompt_cache_key": "http-bridge-dead-anchor",
+                # The client's own anchor: the proxy may not silently drop it.
+                "previous_response_id": first_anchor,
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+
+    # Actionable and terminal, not "retry later". The bare
+    # ``previous_response_not_found`` is deliberately masked by the API layer
+    # into a retryable ``stream_incomplete``; the explicit rejection code is
+    # the one that reaches the client unmasked.
+    assert second.status_code == 404, f"body={second.text[:600]}"
+    error = second.json()["error"]
+    assert error["code"] == "bridge_previous_response_not_found"
+    assert "no longer available" in error["message"]
+    assert "resend the full conversation history" in error["message"]
+    assert sent_frames() == seed_frames
+
+    assert await service.drain_persistence_tasks(timeout_seconds=10)
+    async with SessionLocal() as session:
+        rows = list(
+            (
+                await session.scalars(
+                    select(RequestLog).where(RequestLog.error_code == "bridge_previous_response_not_found")
+                )
+            ).all()
+        )
+    assert len(rows) == 1
+    assert rows[0].model == follow_up_model
+
+    retired = [r.getMessage() for r in caplog.records if "dead_anchor_owner_retired" in r.getMessage()]
+    assert len(retired) == 1
+
+    after_retirement = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": follow_up_model,
+                "instructions": "Return exactly OK.",
+                "input": "continue",
+                "prompt_cache_key": "http-bridge-dead-anchor",
+                "previous_response_id": first_anchor,
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert after_retirement.status_code == 404, after_retirement.text
+    assert after_retirement.json()["error"]["code"] == "bridge_previous_response_not_found"
+    assert any("dead_anchor_owner_already_retired" in record.getMessage() for record in caplog.records)
+    assert sent_frames() == seed_frames
+
+    # The owner is retired, so the client's anchor-free retry binds elsewhere.
+    third = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "continue without the anchor",
+                "prompt_cache_key": "http-bridge-dead-anchor",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert third.status_code == 200, third.text
+    frames = sent_frames()
+    assert frames[:1] == seed_frames
+    ((replacement_account, replacement_frame),) = frames[1:]
+    assert replacement_account == healthy_account.chatgpt_account_id
+    assert replacement_frame["type"] == "response.create"
+    assert "previous_response_id" not in replacement_frame
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_preserves_context_when_the_owner_cannot_return(
     async_client,
     app_instance,
     monkeypatch,
     caplog,
 ):
-    """#1707 without the wait: the first resume after the owner dies must serve.
-
-    The scheduled sweep frees a dormant thread six hours after its last turn.
-    That is too late for the turn a user is actually waiting on, so the connect
-    failure retires the owner in place and rebinds within the same request.
-    """
+    """A delta needs its owner; a full resend can run on its replacement."""
     _install_bridge_settings(monkeypatch, enabled=True)
     owner_account_id = await _import_account(
         async_client,
@@ -9098,7 +9388,7 @@ async def test_v1_responses_http_bridge_rebinds_immediately_when_the_owner_canno
             json={
                 "model": "gpt-5.1",
                 "instructions": "Return exactly OK.",
-                "input": "hello",
+                "input": [{"role": "user", "content": "hello"}],
                 "prompt_cache_key": "http-bridge-instant-retire",
             },
         ),
@@ -9147,20 +9437,642 @@ async def test_v1_responses_http_bridge_rebinds_immediately_when_the_owner_canno
         timeout=_TEST_SYNC_TIMEOUT_SECONDS,
     )
 
-    assert second.status_code == 200
+    assert second.status_code == 502
+    assert second.json()["error"]["code"] == "previous_response_owner_unavailable"
+    assert served_account_ids == [owner_account.id]
+    assert len(upstream.sent_text) == 1
+    assert not any("owner_retired_on_request" in record.getMessage() for record in caplog.records)
+
+    # Retrying with the conversation included lets the replacement continue.
+    history = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+        {"role": "user", "content": "continue"},
+    ]
+    retry = await async_client.post(
+        "/backend-api/codex/responses",
+        headers=thread_headers,
+        json={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": history,
+            "prompt_cache_key": "http-bridge-instant-retire",
+        },
+    )
+    assert retry.status_code == 200
+    replay = json.loads(upstream.sent_text[-1])
+    assert "previous_response_id" not in replay
+    assert replay["input"] == history
+    assert served_account_ids[-1] == healthy_account.id
+    assert any("owner_unavailable_fresh_resend" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_rebinds_when_a_policy_excluded_owner_cannot_return(
+    async_client,
+    app_instance,
+    monkeypatch,
+    caplog,
+):
+    """A rate-limited owner the routing policy excludes must not strand its thread.
+
+    A ``burn_first`` owner that exhausts its window leaves the eligible pool, so
+    selection reports ``continuity_owner_policy_conflict`` rather than
+    ``continuity_owner_unavailable``. The owner still cannot return before the
+    request budget expires, so the same in-request retirement must apply.
+    """
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_policy_return",
+        "http-bridge-policy-return@example.com",
+    )
+    healthy_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_policy_repl_return",
+        "http-bridge-policy-repl-return@example.com",
+    )
+    owner_account = await _get_account(owner_account_id)
+    healthy_account = await _get_account(healthy_account_id)
+    upstream = _ClosingBridgeUpstreamWebSocket()
+    served_account_ids: list[str] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        preferred_account_id = cast(str | None, kwargs.get("preferred_account_id"))
+        if preferred_account_id == owner_account.id:
+            return AccountSelection(
+                account=None,
+                error_message="Required continuity owner is outside the eligible account policy",
+                error_code=CONTINUITY_OWNER_POLICY_CONFLICT,
+            )
+        account = owner_account if not served_account_ids else healthy_account
+        served_account_ids.append(account.id)
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    thread_headers = {"session_id": "session-policy-return", "thread-id": "thread-policy-return"}
+    first = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": [{"role": "user", "content": "hello"}],
+                "prompt_cache_key": "http-bridge-policy-return",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert first.status_code == 200
+
+    service = get_proxy_service_for_app(app_instance)
+    deadline = time.monotonic() + _TEST_SYNC_TIMEOUT_SECONDS
+    owned: list[HttpBridgeSessionRecord] = []
+    while time.monotonic() < deadline:
+        async with SessionLocal() as session:
+            owned = list(
+                (
+                    await session.execute(
+                        select(HttpBridgeSessionRecord).where(HttpBridgeSessionRecord.account_id == owner_account.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if owned:
+            break
+        await asyncio.sleep(0.05)
+    assert owned, "the first turn did not persist a durable bridge row"
+    async with service._http_bridge_lock:
+        service._http_bridge_sessions.clear()
+
+    # The owner is rate limited far beyond this request's budget.
+    async with SessionLocal() as session:
+        await session.execute(
+            update(Account)
+            .where(Account.id == owner_account.id)
+            .values(status=AccountStatus.RATE_LIMITED, reset_at=int(time.time()) + 6 * 3600)
+        )
+        await session.commit()
+
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    second = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "continue",
+                "prompt_cache_key": "http-bridge-policy-return",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+
+    assert second.status_code == 503
+    assert second.json()["error"]["code"] == "continuity_owner_policy_conflict"
+    assert served_account_ids == [owner_account.id]
+    assert len(upstream.sent_text) == 1
+    assert not any("owner_retired_on_request" in record.getMessage() for record in caplog.records)
+
+    # Retrying with the conversation included lets the replacement continue.
+    history = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+        {"role": "user", "content": "continue"},
+    ]
+    retry = await async_client.post(
+        "/backend-api/codex/responses",
+        headers=thread_headers,
+        json={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": history,
+            "prompt_cache_key": "http-bridge-policy-return",
+        },
+    )
+    assert retry.status_code == 200
+    replay = json.loads(upstream.sent_text[-1])
+    assert "previous_response_id" not in replay
+    assert replay["input"] == history
     assert served_account_ids[-1] == healthy_account.id
     retired = [record.getMessage() for record in caplog.records if "owner_retired_on_request" in record.getMessage()]
     assert len(retired) == 1
     assert "outcome=rebind_without_anchor" in retired[0]
 
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_keeps_policy_conflict_for_an_available_owner(
+    async_client,
+    app_instance,
+    monkeypatch,
+    caplog,
+):
+    """A policy conflict on a healthy owner stays fail-closed.
+
+    Only an owner that is itself unavailable is retired; an active owner that a
+    policy excludes still owns upstream state the thread may need.
+    """
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_policy__owner",
+        "http-bridge-policy--owner@example.com",
+    )
+    healthy_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_policy_repl__owner",
+        "http-bridge-policy-repl--owner@example.com",
+    )
+    owner_account = await _get_account(owner_account_id)
+    healthy_account = await _get_account(healthy_account_id)
+    upstream = _ClosingBridgeUpstreamWebSocket()
+    served_account_ids: list[str] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        preferred_account_id = cast(str | None, kwargs.get("preferred_account_id"))
+        if preferred_account_id == owner_account.id:
+            return AccountSelection(
+                account=None,
+                error_message="Required continuity owner is outside the eligible account policy",
+                error_code=CONTINUITY_OWNER_POLICY_CONFLICT,
+            )
+        account = owner_account if not served_account_ids else healthy_account
+        served_account_ids.append(account.id)
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    thread_headers = {"session_id": "session-policy--owner", "thread-id": "thread-policy--owner"}
+    first = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "hello",
+                "prompt_cache_key": "http-bridge-policy--owner",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert first.status_code == 200
+
+    service = get_proxy_service_for_app(app_instance)
+    deadline = time.monotonic() + _TEST_SYNC_TIMEOUT_SECONDS
+    owned: list[HttpBridgeSessionRecord] = []
+    while time.monotonic() < deadline:
+        async with SessionLocal() as session:
+            owned = list(
+                (
+                    await session.execute(
+                        select(HttpBridgeSessionRecord).where(HttpBridgeSessionRecord.account_id == owner_account.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if owned:
+            break
+        await asyncio.sleep(0.05)
+    assert owned, "the first turn did not persist a durable bridge row"
+    async with service._http_bridge_lock:
+        service._http_bridge_sessions.clear()
+
+    # The owner stays active: the conflict is purely a policy exclusion.
+
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    second = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "continue",
+                "prompt_cache_key": "http-bridge-policy--owner",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+
+    assert second.status_code == 503
+    assert second.json()["error"]["code"] == "continuity_owner_policy_conflict"
+    assert not [record for record in caplog.records if "owner_retired_on_request" in record.getMessage()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
+@pytest.mark.parametrize("reset_field", ["resets_at", "resets_in_seconds"])
+@pytest.mark.parametrize("client_anchor", [False, True], ids=["proxy-injected", "client-supplied"])
+@pytest.mark.parametrize("transport_policy", ["always_websocket", "smart"])
+async def test_http_bridge_rate_limited_owner_preserves_reset_and_recovers_full_resend(
+    async_client, app_instance, monkeypatch, caplog, path, reset_field, client_anchor, transport_policy
+):
+    """Persist a long quota reset and recover on a verified full resend.
+
+    When the client supplies its own anchor, it gets a terminal rejection
+    before any dispatch and the owner is retired. Otherwise a delta-only
+    follow-up fails closed while preserving the upstream reset horizon.
+    In both cases a verified full resend reaches a healthy replacement.
+    """
+    dashboard = _make_dashboard_settings()
+    dashboard.http_downstream_transport_policy = transport_policy
+    encrypted_calls = transport_policy == "smart"
+    _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
+    now = 2_000_000_000.0
+    reset_at = 2_000_432_000
+    monkeypatch.setattr("time.time", lambda: now)
+    owner_id = await _import_account(async_client, "acc_reset_owner", "reset-owner@example.com")
+    owner = await _get_account(owner_id)
+
+    class LimitedOwnerWebSocket(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            """Complete the first turn, then reject its owner with a long reset."""
+            if not self.sent_text:
+                await super().send_text(text)
+                return
+            self.sent_text.append(text)
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "error",
+                            "status": 429,
+                            "error": {
+                                "type": "usage_limit_reached",
+                                "message": "The usage limit has been reached",
+                                reset_field: reset_at if reset_field == "resets_at" else 432_000,
+                            },
+                        }
+                    ),
+                )
+            )
+
+    owner_upstream = LimitedOwnerWebSocket("resp_reset_owner")
+    replacement_upstream = _FakeBridgeUpstreamWebSocket("resp_reset_replacement")
+    connected_accounts: list[str] = []
+
+    async def fresh_account(self, target, *, force=False, timeout_seconds):
+        """Keep fixture accounts usable without invoking an external refresh."""
+        return target
+
+    async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
+        """Record account selection and return that account's upstream socket."""
+        connected_accounts.append(account_id_header)
+        return owner_upstream if account_id_header == owner.chatgpt_account_id else replacement_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh_account)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    headers = {"session_id": "reset-session", "thread-id": "reset-thread"}
+    first_input = [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
+    guard_case = encrypted_calls and not client_anchor and reset_field == "resets_at"
+    key_scope_case = guard_case and path == "/v1/responses"
+    if key_scope_case:
+        settings = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+        assert settings.status_code == 200
+        key_response = await async_client.post(
+            "/api/api-keys/",
+            json={
+                "name": "owner-replay",
+                "assignedAccountIds": [owner_id],
+                "limits": [{"limitType": "total_tokens", "limitWindow": "daily", "maxValue": 1_000_000}],
+            },
+        )
+        assert key_response.status_code == 200
+        api_key = key_response.json()
+        headers["Authorization"] = f"Bearer {api_key['key']}"
+
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    body = {"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": first_input, "stream": True}
+    first, first_headers = await _collect_sse_events_with_headers(async_client, path, json_body=body, headers=headers)
+    assert first[-1]["response"]["id"] == "resp_reset_owner_1"
+    expected_admission = "smart_session" if encrypted_calls else "always_websocket"
+    assert f"stage=admission reason={expected_admission}" in caplog.text
+    headers["x-codex-turn-state"] = first_headers["x-codex-turn-state"]
+
+    replacement_id = await _import_account(async_client, "acc_reset_replacement", "reset-replacement@example.com")
+    replacement = await _get_account(replacement_id)
+    if key_scope_case:
+        key_path = f"/api/api-keys/{api_key['id']}"
+        scope = await async_client.patch(key_path, json={"assignedAccountIds": [owner_id, replacement_id]})
+        assert scope.status_code == 200
+    # A delta-only continuation fails closed under the full-resend proof gate,
+    # while preserving the owner's upstream reset horizon; a verified full
+    # resend then retires that unavailable owner within the same request.
+    failed = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
+    if key_scope_case:
+        assert failed.status_code == 429
+        assert failed.json()["error"]["code"] == "usage_limit_reached"
+    else:
+        assert failed.status_code == 502
+        assert failed.json()["error"]["code"] == "stream_incomplete"
+    async with asyncio.timeout(_TEST_SYNC_TIMEOUT_SECONDS):
+        limited = await _get_account(owner_id)
+        while limited.status != AccountStatus.RATE_LIMITED:
+            await asyncio.sleep(0.01)
+            limited = await _get_account(owner_id)
+    assert limited.status == AccountStatus.RATE_LIMITED
+    assert limited.reset_at == reset_at
+
+    if client_anchor and not encrypted_calls:
+        explicit = await async_client.post(
+            path,
+            json={**body, "input": "continue", "previous_response_id": "resp_reset_owner_1"},
+            headers=headers,
+        )
+        assert explicit.status_code == 404
+        assert explicit.json()["error"]["code"] == "bridge_previous_response_not_found"
+        assert replacement_upstream.sent_text == []
+        assert any("dead_anchor_owner_retired" in record.getMessage() for record in caplog.records)
+    else:
+        if key_scope_case:
+            # Close the first socket after the keyed quota failure so the next
+            # HTTP request exercises selection instead of racing its reader.
+            service = get_proxy_service_for_app(app_instance)
+            assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+            async with service._http_bridge_lock:
+                owner_sessions = [
+                    session for session in service._http_bridge_sessions.values() if session.account.id == owner_id
+                ]
+            for session in owner_sessions:
+                await service._close_http_bridge_session(session)
+        delta_only = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
+        assert delta_only.status_code == 502
+        assert delta_only.json()["error"]["code"] == "previous_response_owner_unavailable"
+        assert "forking the conversation" not in delta_only.json()["error"]["message"]
+        assert replacement_upstream.sent_text == []
+        assert not any("owner_retired_on_request" in record.getMessage() for record in caplog.records)
+
+    history = [
+        *first_input,
+        {"role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    tool_items = [
+        {"type": "function_call", "status": "completed", "call_id": "call_fn", "name": "inspect", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_fn", "output": "function result"},
+        {
+            "type": "custom_tool_call",
+            "status": "completed",
+            "call_id": "call_custom",
+            "name": "patch",
+            "input": "patch",
+        },
+        {"type": "custom_tool_call_output", "call_id": "call_custom", "output": "custom result"},
+    ]
+    resend_body = {**body, "input": history}
+    if encrypted_calls:
+        encrypted_tool_items = [
+            {**item, "id": f"item_{index}", "encrypted_content": "opaque-copy"}
+            if item["type"].endswith("_call")
+            else item
+            for index, item in enumerate(tool_items)
+        ]
+        resend_body["input"] = [
+            *first_input,
+            {"type": "reasoning", "encrypted_content": "opaque-reasoning", "summary": []},
+            *encrypted_tool_items,
+            *history[1:],
+        ]
+        history = [*first_input, *tool_items, *history[1:]]
+        if client_anchor:
+            resend_body["previous_response_id"] = "resp_reset_owner_1"
+
+    if guard_case:
+        protected_histories = {
+            "different-prefix": [{"role": "user", "content": "a different chain"}, *resend_body["input"][1:]],
+            "missing-plaintext": [
+                {key: value for key, value in item.items() if key != "arguments"}
+                if item.get("type") == "function_call"
+                else item
+                for item in resend_body["input"]
+            ],
+            "no-output-pair": [item for item in resend_body["input"] if item.get("type") != "function_call_output"],
+            "nonportable-metadata": [
+                {**item, "internal_chat_message_metadata_passthrough": {"turn_id": "turn_1", "create_time": 1}}
+                if item.get("type") == "function_call"
+                else item
+                for item in resend_body["input"]
+            ],
+            "namespace": [
+                {**item, "namespace": "unclassified"} if item.get("type") == "function_call" else item
+                for item in resend_body["input"]
+            ],
+            "configuration-update": [
+                *resend_body["input"][:-1],
+                {"type": "configuration_update", "reasoning": {"effort": "medium"}},
+                resend_body["input"][-1],
+            ],
+            "owner-bound-agent-message": [
+                *resend_body["input"],
+                {
+                    "type": "agent_message",
+                    "author": "worker",
+                    "recipient": "parent",
+                    "content": [{"type": "input_text", "text": "result"}],
+                },
+            ],
+        }
+        for case, protected_history in protected_histories.items():
+            refused = await async_client.post(path, headers=headers, json={**resend_body, "input": protected_history})
+            assert refused.status_code == 502, case
+            error = refused.json()["error"]
+            assert error["code"] == "previous_response_owner_unavailable", case
+            if case in {"namespace", "nonportable-metadata", "owner-bound-agent-message", "missing-plaintext"}:
+                assert "Wait for the owner to become available" in error["message"], case
+                assert "forking the conversation" in error["message"], case
+            if case == "different-prefix":
+                assert "forking the conversation" not in error["message"]
+            assert replacement_upstream.sent_text == [], case
+
+        anchored_owner_bound_resend = {
+            **resend_body,
+            "previous_response_id": "resp_reset_owner_1",
+            "input": protected_histories["owner-bound-agent-message"],
+        }
+        owner_dispatches = len(owner_upstream.sent_text)
+        with monkeypatch.context() as forward_patch:
+            if path == "/backend-api/codex/responses":
+                service = get_proxy_service_for_app(app_instance)
+                create_session = service._get_or_create_http_bridge_session
+
+                async def forward_then_select(key, **kwargs):
+                    if kwargs["allow_forward_to_owner"]:
+                        return proxy_module._HTTPBridgeOwnerForward("remote-owner", "http://unused", key)
+                    return await create_session(key, **kwargs)
+
+                async def unreachable_owner(**kwargs):
+                    raise http_bridge_owner_forwarding_module._OwnerForwardRequestError(
+                        proxy_module.ProxyResponseError(
+                            502, proxy_module.openai_error("bridge_owner_unreachable", "Owner unreachable")
+                        ),
+                        outcome=http_bridge_owner_forwarding_module._OwnerForwardOutcome.NOT_DISPATCHED,
+                    )
+                    yield ""  # pragma: no cover
+
+                forward_patch.setattr(service, "_get_or_create_http_bridge_session", forward_then_select)
+                forward_patch.setattr(service, "_forward_http_bridge_request_to_owner", unreachable_owner)
+
+            for _ in range(2):
+                refused = await async_client.post(path, headers=headers, json=anchored_owner_bound_resend)
+                assert refused.status_code == 502, refused.text
+                error = refused.json()["error"]
+                assert error["code"] == "previous_response_owner_unavailable"
+                assert "Wait for the owner to become available" in error["message"]
+                assert "forking the conversation" in error["message"]
+                assert len(owner_upstream.sent_text) == owner_dispatches
+                assert replacement_upstream.sent_text == []
+            if path == "/backend-api/codex/responses":
+                assert "event=previous_response_recover_local" in caplog.text
+        assert "dead_anchor_owner_retired" not in caplog.text
+
+        changed_model = await async_client.post(
+            path,
+            headers={key: value for key, value in headers.items() if key != "x-codex-turn-state"},
+            json={**resend_body, "model": "gpt-5.2", "input": protected_histories["owner-bound-agent-message"]},
+        )
+        assert changed_model.status_code == 502, changed_model.text
+        assert "event=model_transition_isolated" in caplog.text
+        error = changed_model.json()["error"]
+        assert error["code"] == "previous_response_owner_unavailable"
+        assert "Wait for the owner to become available" in error["message"]
+        assert "forking the conversation" in error["message"]
+        assert replacement_upstream.sent_text == []
+
+        pause = await async_client.post(f"/api/accounts/{replacement_id}/pause")
+        assert pause.status_code == 200
+        unavailable = await async_client.post(path, headers=headers, json=resend_body)
+        assert unavailable.status_code == 503
+        assert replacement_upstream.sent_text == []
+        reactivate = await async_client.post(f"/api/accounts/{replacement_id}/reactivate")
+        assert reactivate.status_code == 200
+
+    if key_scope_case:
+        scope = await async_client.patch(key_path, json={"assignedAccountIds": [owner_id]})
+        assert scope.status_code == 200
+        disallowed = await async_client.post(path, headers=headers, json=resend_body)
+        assert disallowed.status_code == 503
+        assert replacement_upstream.sent_text == []
+        scope = await async_client.patch(key_path, json={"assignedAccountIds": [owner_id, replacement_id]})
+        assert scope.status_code == 200
+
+    owner_dispatches_before_recovery = len(owner_upstream.sent_text)
+    if not key_scope_case:
+        assert owner_dispatches_before_recovery == 2
+    resumed, resumed_headers = await _collect_sse_events_with_headers(
+        async_client, path, json_body=resend_body, headers=headers
+    )
+    assert resumed[-1]["response"]["id"] == "resp_reset_replacement_1"
+    assert connected_accounts[-1] == replacement.chatgpt_account_id
+    assert len(owner_upstream.sent_text) == owner_dispatches_before_recovery
+    assert len(replacement_upstream.sent_text) == 1
+    assert json.loads(replacement_upstream.sent_text[0])["input"] == history
+    assert "previous_response_id" not in json.loads(replacement_upstream.sent_text[0])
+    if not client_anchor:
+        assert any("owner_unavailable_fresh_resend" in record.getMessage() for record in caplog.records)
+    if encrypted_calls:
+        follow_up = await _collect_sse_events(
+            async_client,
+            path,
+            json_body={**body, "input": "next", "previous_response_id": "resp_reset_replacement_1"},
+            headers={**headers, "x-codex-turn-state": resumed_headers["x-codex-turn-state"]},
+        )
+        assert follow_up[-1]["response"]["id"] == "resp_reset_replacement_2"
+        assert len(replacement_upstream.sent_text) == 2
+        assert json.loads(replacement_upstream.sent_text[1])["previous_response_id"] == "resp_reset_replacement_1"
     async with SessionLocal() as session:
-        rows = list((await session.execute(select(HttpBridgeSessionRecord))).scalars().all())
-    # The rebind claimed the row for the replacement, and that claim clears the
-    # marker the retirement wrote — retirement is a step, not a resting state.
-    assert [row.account_id for row in rows if row.account_id == owner_account.id] == []
-    assert any(row.account_id == healthy_account.id for row in rows)
-    assert all(row.continuity_abandoned_at is None for row in rows)
-    assert all(row.continuity_abandonment_scope is None for row in rows)
+        rows = (await session.execute(select(HttpBridgeSessionRecord))).scalars().all()
+        if key_scope_case:
+            reservation_statuses = (
+                await session.scalars(
+                    select(ApiKeyUsageReservation.status).where(ApiKeyUsageReservation.api_key_id == api_key["id"])
+                )
+            ).all()
+            assert reservation_statuses.count("finalized") == 3
+            assert "reserved" not in reservation_statuses
+    assert any(row.account_id == replacement_id for row in rows)
 
 
 @pytest.mark.asyncio
