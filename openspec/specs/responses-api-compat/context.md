@@ -44,6 +44,7 @@ See `openspec/specs/responses-api-compat/spec.md` for normative requirements.
 - A post-send liveness timeout is delivery-ambiguous. It remains account-neutral, is never transparently replayed, and retires the affected upstream socket so a client retry opens a fresh route without risking duplicated model work or tool side effects.
 - An HTTP SSE first-event `stream_idle_timeout` is also account-neutral for health writes. The request may still exclude that account and fail over, but idle silence must not increment `error_count` or move the account into probe/drain.
 - HTTP bridge settlement ownership is explicit: `closed` rejects new work but does not imply that a submitter owns existing siblings. Only a liveness-failed send claims whole-deque settlement under the lifecycle lock; otherwise the reader remains responsible for settling pending requests when the transport dies.
+- Transport-end evidence on direct Python `websockets` and routed aiohttp receives distinguishes a closed transport from local decode or protocol errors. For a returned aiohttp error with an unknown cause, an independently closed socket supplies the evidence. Without it, the bridge can use its existing non-transport drop path when its settlement gates allow. The native helper retains its own classification, including backpressure.
 - A DRAINING durable row with a live lease is still owned. Foreign `claim_live_session` and local session create must not steal it, including when forced recovery would otherwise run because the owner endpoint is missing; expired or ownerless DRAINING rows remain recoverable.
 - Hard-affinity retry-circuit evidence is request-lifecycle evidence: retirement counts only while the bridge still owns an eventless pending request. Idle no-pending retirement remains observable but neutral, so routine socket churn cannot manufacture the first strike for a later real timeout.
 
@@ -134,6 +135,20 @@ To verify a completed Fast Mode request:
 This distinction matters for quota and cost accounting: codex-lb prices the
 request from the effective billable `serviceTier`, not from the requested tier
 when upstream reports a different actual tier.
+
+## Live HTTP bridge event delivery
+
+Each bridge request can retain live events up to twice the existing upstream
+frame limit, within the shared 256 MiB process budget. The shared reader
+publishes synchronously and continues processing sibling requests. Overflow
+revokes the affected request's queue. The consumer can drain its retained
+prefix, an explicit failure, and EOS. Durable settlement and transcript replay
+retain their existing ownership and limits.
+
+Buffered reads remove their item synchronously. Empty reads use a future in
+the consumer task so a cancelled wake cannot lose an item. Explicit detachment
+releases unread payloads after the completion claimant finishes. Bridge
+WebSockets use ordinary native transport selection.
 
 ## Include Allowlist (Reference)
 
@@ -328,3 +343,11 @@ File operations follow the existing pre-visible unary retry policy. The file cli
 For example, an unpinned upload whose account A cannot connect to its proxy can complete through account B, and the resulting file owner pin belongs to B. Finalization of a file pinned to A remains on A. Ambiguous request delivery, body-read failures, and host-wide network failures do not permit cross-account retries.
 
 Finalization may issue several upstream polls within one downstream call. A refused connection on its first poll can still use an eligible fallback account. After a poll has returned `retry` from A, however, a later refused connection must fail the operation on A: the pre-dispatch status of the later request does not undo the earlier poll's account-local progress. This applies even when no file owner pin was found; direct transport polling retains its existing behavior.
+
+## Local quarantine cleanup and durable adoption
+
+The [cleanup requirements](spec.md#requirement-completion-cleanup-distinguishes-local-failures-from-durable-adoption) distinguish a response's local failure cutoff from the durable evidence it later adopts. A cutoff captured only after loading can erase a concurrent first strike; moving every fence earlier instead delays durable-only cleanup. Keeping both authorities preserves the existing settlement and registration timing.
+
+For example, a local poison arm at time 100 with deadline 700 keeps deadline 700 after a longer durable poison contribution is settled. A first strike recorded during the same completion remains count 1, so the next timeout can reach the existing threshold. A verified replay retains the origin's older cutoff, including when a same-key completion load revokes durable poison before final cleanup.
+
+This change retains the poison-preserving soft cap and TTL behavior. It does not classify unrelated keys as poisoned when the registry fills; broader overflow and unconditional memory-bound choices remain separate.
