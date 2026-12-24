@@ -167,6 +167,7 @@ from app.core.openai.parsing import classify_event_type, parse_response_payload
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    normalize_configuration_update_wire_reasoning_efforts_in_payload,
     normalize_tool_type,
     responses_request_has_explicit_prompt_cache_controls,
     strip_replayed_tool_call_namespaces_from_payload,
@@ -305,6 +306,7 @@ from app.modules.proxy.request_policy import (
     apply_prohibit_fast_mode,
     enforce_strict_function_tools_format,
     enforce_strict_text_format,
+    has_persistent_reasoning_control,
     model_alias_requests_fast_mode,
     normalize_responses_request_payload,
     normalize_source_reasoning_aliases,
@@ -4168,7 +4170,9 @@ def _is_codex_backend_catalog_model(model: UpstreamModel) -> bool:
     return model.raw.get("shell_type") == "shell_command"
 
 
-_CODEX_WIRE_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+_CODEX_WIRE_REASONING_EFFORTS = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+)
 
 
 def _codex_model_truncation_policy(model: UpstreamModel) -> CodexTruncationPolicy:
@@ -5260,8 +5264,14 @@ def _shape_source_responses_payload(
     """Project the client body onto what the source may see (telemetry stripped, reasoning aliases resolved)."""
 
     source_payload = strip_source_telemetry(payload.model_dump_for_forwarding())
-    preserve_materialized_provider_alias = payload._codex_lb_provider_reasoning_effort_materialized and (
-        api_key is None or (api_key.enforced_reasoning_effort is None and api_key.allowed_reasoning_efforts is None)
+    normalize_configuration_update_wire_reasoning_efforts_in_payload(source_payload)
+    has_persistent_alias = has_persistent_reasoning_control(source_payload)
+    preserve_materialized_provider_alias = (
+        payload._codex_lb_provider_reasoning_effort_materialized
+        and not has_persistent_alias
+        and (
+            api_key is None or (api_key.enforced_reasoning_effort is None and api_key.allowed_reasoning_efforts is None)
+        )
     )
     if preserve_materialized_provider_alias:
         reasoning = source_payload.get("reasoning")
@@ -5271,15 +5281,23 @@ def _shape_source_responses_payload(
                 source_payload["reasoning"] = reasoning
             else:
                 source_payload.pop("reasoning")
-    if api_key is not None and (
-        api_key.enforced_reasoning_effort is not None
-        or (api_key.allowed_reasoning_efforts is not None and payload._codex_lb_client_reasoning_effort is not None)
-    ):
+    if (
+        api_key is not None
+        and (
+            api_key.enforced_reasoning_effort is not None
+            or (api_key.allowed_reasoning_efforts is not None and payload._codex_lb_client_reasoning_effort is not None)
+        )
+    ) or has_persistent_alias:
         normalize_source_reasoning_aliases(source_payload)
+    request_reasoning_effort = (
+        payload._codex_lb_request_reasoning_effort
+        if payload._codex_lb_configuration_update_effort is not None
+        else (payload._codex_lb_request_reasoning_effort or payload._codex_lb_client_reasoning_effort)
+    )
     source_reasoning_effort = (
         api_key.enforced_reasoning_effort
         if api_key is not None and api_key.enforced_reasoning_effort is not None
-        else payload._codex_lb_client_reasoning_effort
+        else request_reasoning_effort
     )
     if source_reasoning_effort is not None and not preserve_materialized_provider_alias:
         source_reasoning_effort = resolve_wire_reasoning_effort(source_reasoning_effort)

@@ -643,6 +643,8 @@ class ResponsesTextControls(BaseModel):
 class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
 
     @model_validator(mode="before")
@@ -776,6 +778,8 @@ class ResponsesRequest(BaseModel):
 class ResponsesCompactRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
     @classmethod
@@ -909,6 +913,45 @@ _COMPACT_OMITTED_INLINE_IMAGE_TEXT = (
 )
 
 
+def normalize_configuration_update_wire_reasoning_efforts(
+    input_value: JsonValue | None,
+) -> list[JsonValue] | None:
+    """Return a copy of ``input_value`` with ``configuration_update`` ``persistent`` efforts mapped to ``disabled``.
+
+    Returns ``None`` when no item required normalization so callers avoid
+    unnecessary copies and leave existing ``"disabled"`` entries untouched.
+    """
+    if not is_json_list(input_value):
+        return None
+    normalized_items: list[JsonValue] | None = None
+    for index, item in enumerate(input_value):
+        if not is_json_mapping(item) or item.get("type") != "configuration_update":
+            continue
+        item_reasoning = item.get("reasoning")
+        if not is_json_mapping(item_reasoning):
+            continue
+        item_effort = item_reasoning.get("effort")
+        if not isinstance(item_effort, str) or item_effort.strip().lower() != "persistent":
+            continue
+        if normalized_items is None:
+            normalized_items = list(input_value)
+        copied_reasoning = dict(item_reasoning)
+        copied_reasoning["effort"] = "disabled"
+        copied_item = dict(item)
+        copied_item["reasoning"] = copied_reasoning
+        normalized_items[index] = copied_item
+    return normalized_items
+
+
+def normalize_configuration_update_wire_reasoning_efforts_in_payload(
+    payload: MutableJsonObject,
+) -> None:
+    """Normalize ``configuration_update`` ``persistent`` efforts to ``disabled`` on an outbound payload copy."""
+    normalized_input = normalize_configuration_update_wire_reasoning_efforts(payload.get("input"))
+    if normalized_input is not None:
+        payload["input"] = normalized_input
+
+
 def _strip_unsupported_fields(
     payload: MutableJsonObject,
     *,
@@ -918,6 +961,7 @@ def _strip_unsupported_fields(
     _normalize_service_tier_aliases(payload)
     _strip_subscription_prompt_cache_controls(payload)
     _sanitize_interleaved_reasoning_input(payload)
+    normalize_configuration_update_wire_reasoning_efforts_in_payload(payload)
     _strip_poisoned_local_compact_fallback_items(payload)
     if strip_replayed_tool_call_namespaces:
         strip_replayed_tool_call_namespaces_from_payload(payload)
@@ -1862,8 +1906,8 @@ def normalize_reasoning_aliases(payload: MutableJsonObject) -> None:
         reasoning_map = {}
 
     existing_effort = reasoning_map.get("effort")
-    if isinstance(existing_effort, str) and not existing_effort.strip():
-        reasoning_map.pop("effort")
+    if existing_effort is None or (isinstance(existing_effort, str) and not existing_effort.strip()):
+        reasoning_map.pop("effort", None)
 
     alias_effort = next(
         (
@@ -1902,7 +1946,7 @@ def _normalize_thinking_alias(
             return {"effort": "medium"}
     if isinstance(thinking, str):
         normalized = thinking.strip().lower()
-        if normalized in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        if normalized in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}:
             return {"effort": normalized}
         if normalized in {"enabled", "true", "on"}:
             return {"effort": "medium"}
