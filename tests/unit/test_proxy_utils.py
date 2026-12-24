@@ -35,6 +35,7 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
 import app.core.clients.proxy as proxy_module
+import app.core.clients.proxy_websocket as proxy_websocket_module
 import app.core.openai.requests as openai_requests_module
 import app.core.resilience.network_recovery as network_recovery_module
 import app.modules.proxy.load_balancer as load_balancer_module
@@ -24664,8 +24665,96 @@ async def test_create_http_bridge_session_fails_over_after_repeated_401_refresh_
     record_error.assert_awaited_once_with(account_a)
 
 
+@pytest.mark.parametrize("owner_bound", [True, False], ids=["required-owner", "movable"])
+@pytest.mark.parametrize("retryable", [True, False], ids=["retryable-envelope", "plain-forbidden"])
 @pytest.mark.asyncio
-async def test_connect_proxy_websocket_previous_response_owner_usage_limit_fails_closed(monkeypatch):
+async def test_connect_proxy_websocket_403_preserves_required_owner_error(monkeypatch, caplog, owner_bound, retryable):
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    settings = _make_proxy_settings()
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    owner = _make_account("acc_ws_403_owner")
+    other = _make_account("acc_ws_403_other")
+    body = (
+        b'{"error":{"type":"server_error","code":"upstream_error","message":"Invalid response status"}}'
+        if retryable
+        else None
+    )
+    payload = proxy_websocket_module._handshake_error_payload(403, "Invalid response status", body=body)
+    handshake_error = proxy_module.ProxyResponseError(403, payload, failure_phase="connect")
+    upstream = SimpleNamespace()
+    pool_select = AsyncMock(
+        side_effect=[
+            AccountSelection(account=owner, error_message=None),
+            AccountSelection(account=other, error_message=None),
+        ]
+    )
+    open_upstream = AsyncMock(side_effect=[handshake_error, upstream])
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service._load_balancer, "select_account", pool_select)
+    monkeypatch.setattr(service._load_balancer, "record_error", AsyncMock())
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(side_effect=lambda account, **_kw: account))
+    monkeypatch.setattr(service, "_open_upstream_websocket", open_upstream)
+    monkeypatch.setattr(service, "_release_websocket_reservation", AsyncMock())
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_403_owner",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=service._clock.monotonic(),
+        replay_required_account_id=owner.id if owner_bound else None,
+    )
+    websocket_send = AsyncMock()
+    result = await service._connect_proxy_websocket(
+        {},
+        sticky_key=None,
+        sticky_kind=None,
+        prefer_earlier_reset=False,
+        routing_strategy="usage_weighted",
+        model=request_state.model,
+        request_state=request_state,
+        api_key=None,
+        client_send_lock=anyio.Lock(),
+        websocket=cast(WebSocket, SimpleNamespace(send_text=websocket_send)),
+    )
+
+    first_selection = pool_select.await_args_list[0]
+    assert first_selection.kwargs.get("required_account_is_ownership_constraint", False) is owner_bound
+    assert first_selection.kwargs.get("required_account_id") == (owner.id if owner_bound else None)
+
+    if retryable and not owner_bound:
+        assert result == (other, upstream)
+        assert pool_select.await_count == 2
+        assert pool_select.await_args_list[-1].kwargs["exclude_account_ids"] == {owner.id}
+        assert [call.args[0].id for call in open_upstream.await_args_list] == [owner.id, other.id]
+        websocket_send.assert_not_awaited()
+        return
+    assert result == (None, None)
+    pool_select.assert_awaited_once()
+    open_upstream.assert_awaited_once()
+    assert open_upstream.await_args_list[0].args[0].id == owner.id
+    websocket_send.assert_awaited_once()
+    sent = json.loads(websocket_send.await_args_list[0].args[0])
+    assert sent["status"] == 403
+    assert sent["error"] == payload["error"]
+    assert request_logs.calls[0]["error_code"] == ("upstream_error" if retryable else "forbidden")
+    assert request_logs.calls[0]["account_id"] == owner.id
+    assert request_state.replay_required_account_id == (owner.id if owner_bound else None)
+    assert "action=surface" in caplog.text
+    assert "action=failover_next" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("error_code", "error_message"),
+    [("usage_limit_reached", "usage limit reached"), ("insufficient_quota", "You exceeded your current quota")],
+    ids=["rate-limit", "quota"],
+)
+@pytest.mark.asyncio
+async def test_connect_proxy_websocket_previous_response_owner_usage_limit_fails_closed(
+    monkeypatch, error_code, error_message
+):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
     account_owner = _make_account("acc_ws_prev_owner")
@@ -24681,13 +24770,15 @@ async def test_connect_proxy_websocket_previous_response_owner_usage_limit_fails
         return AccountSelection(account=account_other, error_message=None)
 
     mark_rate_limit = AsyncMock()
+    mark_quota_exceeded = AsyncMock()
     first_handshake_error = proxy_module.ProxyResponseError(
         429,
-        openai_error("usage_limit_reached", "usage limit reached"),
+        openai_error(error_code, error_message),
     )
 
     monkeypatch.setattr(service, "_select_account_with_budget", select_account)
     monkeypatch.setattr(service._load_balancer, "mark_rate_limit", mark_rate_limit)
+    monkeypatch.setattr(service._load_balancer, "mark_quota_exceeded", mark_quota_exceeded)
     monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account_owner))
     monkeypatch.setattr(service, "_open_upstream_websocket", AsyncMock(side_effect=[first_handshake_error]))
     monkeypatch.setattr(service, "_release_websocket_reservation", AsyncMock())
@@ -24721,20 +24812,25 @@ async def test_connect_proxy_websocket_previous_response_owner_usage_limit_fails
 
     assert selected_account is None
     assert selected_upstream is None
-    assert seen_excluded_account_ids == [set(), {account_owner.id}]
-    mark_rate_limit.assert_awaited_once()
-    mark_call = mark_rate_limit.await_args
+    assert seen_excluded_account_ids == [set()]
+    if error_code == "usage_limit_reached":
+        mark_rate_limit.assert_awaited_once()
+        mark_quota_exceeded.assert_not_awaited()
+        mark_call = mark_rate_limit.await_args
+    else:
+        mark_quota_exceeded.assert_awaited_once()
+        mark_rate_limit.assert_not_awaited()
+        mark_call = mark_quota_exceeded.await_args
     assert mark_call is not None
     assert mark_call.args[0] == account_owner
-    assert mark_call.args[1]["message"] == "usage limit reached"
+    assert mark_call.args[1]["message"] == error_message
     await_args = websocket_send.await_args
     assert await_args is not None
     sent_payload = json.loads(await_args.args[0])
-    assert sent_payload["status"] == 502
-    assert sent_payload["error"]["code"] == "previous_response_owner_unavailable"
-    assert sent_payload["error"]["message"] == "Previous response owner account is unavailable; retry later."
+    assert sent_payload["status"] == 429
+    assert sent_payload["error"] == first_handshake_error.payload["error"]
     assert request_logs.calls[0]["request_id"] == "ws_req_prev_owner_handshake_429"
-    assert request_logs.calls[0]["error_code"] == "previous_response_owner_unavailable"
+    assert request_logs.calls[0]["error_code"] == error_code
     assert request_logs.calls[0]["account_id"] == account_owner.id
 
 
@@ -24791,13 +24887,13 @@ async def test_connect_proxy_websocket_account_bound_replay_stays_on_owner(monke
 
     assert selected_account is None
     assert selected_upstream is None
-    assert select_account.await_count == 2
-    assert select_account.await_args_list[1].kwargs["preferred_account_id"] == account_owner.id
+    select_account.assert_awaited_once()
     open_upstream.assert_awaited_once()
     websocket_send_args = websocket_send.await_args
     assert websocket_send_args is not None
     sent_payload = json.loads(websocket_send_args.args[0])
-    assert sent_payload["error"]["code"] == "previous_response_owner_unavailable"
+    assert sent_payload["status"] == 429
+    assert sent_payload["error"] == handshake_error.payload["error"]
 
 
 @pytest.mark.asyncio
@@ -46481,19 +46577,17 @@ def test_classify_upstream_close_clean_for_clean_close_before_any_response_event
     assert proxy_service._classify_upstream_close(1011, response_events_seen=0) == "transient"
 
 
-def test_account_neutral_transport_drop_requires_no_close_frame_and_no_response_events():
-    # Issue #1754: only a frame-less drop before any application-layer
-    # response event is account-neutral; any close frame or streamed events
-    # keep the account penalty semantics.
-    assert proxy_service._is_account_neutral_transport_drop(None, response_events_seen=0) is True
-    assert proxy_service._is_account_neutral_transport_drop(None, response_events_seen=8) is False
-    assert proxy_service._is_account_neutral_transport_drop(1000, response_events_seen=0) is False
-    assert proxy_service._is_account_neutral_transport_drop(1008, response_events_seen=0) is False
-    assert proxy_service._is_account_neutral_transport_drop(1011, response_events_seen=0) is False
+def test_account_neutral_transport_drop_requires_no_upstream_close_frame():
+    assert proxy_service._is_account_neutral_transport_drop(None) is True
+    assert proxy_service._is_account_neutral_transport_drop(None, close_frame_received=True) is False
+    assert proxy_service._is_account_neutral_transport_drop(1000) is True
+    assert proxy_service._is_account_neutral_transport_drop(1000, close_frame_received=True) is False
+    assert proxy_service._is_account_neutral_transport_drop(1008) is False
+    assert proxy_service._is_account_neutral_transport_drop(1011) is False
     # RFC 6455 reserves 1006: it never travels in an actual close frame, so a
     # synthesized abnormal-closure code counts as frame-less.
-    assert proxy_service._is_account_neutral_transport_drop(1006, response_events_seen=0) is True
-    assert proxy_service._is_account_neutral_transport_drop(1006, response_events_seen=1) is False
+    assert proxy_service._is_account_neutral_transport_drop(1006) is True
+    assert proxy_service._is_account_neutral_transport_drop(1006, close_frame_received=True) is False
 
 
 @pytest.mark.asyncio
@@ -50874,10 +50968,11 @@ async def test_retry_http_bridge_precreated_request_propagates_reader_restart(mo
         service_tier=None,
         reasoning_effort=None,
         api_key_reservation=None,
-        started_at=0.0,
+        started_at=time.monotonic(),
         awaiting_response_created=True,
         request_text='{"type":"response.create"}',
         transport="http",
+        event_queue=asyncio.Queue(),
     )
     session = proxy_service._HTTPBridgeSession(
         key=proxy_service._HTTPBridgeSessionKey("prompt_cache", "bridge-external-idle-retry", None),
@@ -52014,6 +52109,7 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
     }
     original_text = json.dumps(original_payload, separators=(",", ":"))
     fresh_text = json.dumps(fresh_payload, separators=(",", ":"))
+    event_queue: asyncio.Queue[str | None] = asyncio.Queue()
     request_state = proxy_service._WebSocketRequestState(
         request_id="req_bridge_file_owner_required",
         model="gpt-5.1",
@@ -52031,6 +52127,7 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
         fresh_upstream_request_is_retry_safe=True,
         input_item_count=1,
         input_full_fingerprint=proxy_service._fingerprint_input_items(original_input),
+        event_queue=event_queue,
     )
     owner_lease = proxy_service.AccountLease(
         lease_id="lease_existing_file_owner_stream",
@@ -52057,6 +52154,8 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
         account_lease=owner_lease,
     )
     selection_calls: list[dict[str, object]] = []
+    release_account_lease = AsyncMock()
+    handle_stream_error = AsyncMock()
 
     async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
         selection_calls.append(dict(kwargs))
@@ -52073,9 +52172,11 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
-    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(service, "_clock", SimpleNamespace(monotonic=lambda: 10.0))
     monkeypatch.setattr(service, "_select_account_with_budget_for_stream", select_account)
     monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=replacement_account))
+    monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_account_lease)
     monkeypatch.setattr(
         service,
         "_open_upstream_websocket_with_budget",
@@ -52094,12 +52195,30 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
     assert len(selection_calls) == 1
     wrong_send_text.assert_not_awaited()
     assert session.account is owner_account
-    assert session.account_lease is owner_lease
+    # Owner loss retires the detached bridge before surfacing the typed
+    # continuity error. Its resource-close owner must release the old stream
+    # lease rather than leaving a closed session holding capacity.
+    assert session.account_lease is None
+    assert session.closed is True
+    assert session.pending_requests == deque()
+    assert session.queued_request_count == 0
+    release_account_lease.assert_awaited_once_with(owner_lease)
     assert request_state.request_text == original_text
     assert request_state.previous_response_id == "resp_file_anchor"
     assert request_state.preferred_account_id == owner_account.id
     assert request_state.excluded_account_ids == set()
     assert request_state.error_code_override == "previous_response_owner_unavailable"
+    event_block = await asyncio.wait_for(event_queue.get(), timeout=1.0)
+    assert event_block is not None
+    assert await asyncio.wait_for(event_queue.get(), timeout=1.0) is None
+    payload = parse_sse_data_json(event_block)
+    assert isinstance(payload, dict)
+    response = payload["response"]
+    assert isinstance(response, dict)
+    error = response["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "previous_response_owner_unavailable"
+    handle_stream_error.assert_not_awaited()
 
 
 @pytest.mark.asyncio

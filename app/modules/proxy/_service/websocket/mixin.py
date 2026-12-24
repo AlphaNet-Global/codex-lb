@@ -63,6 +63,7 @@ from app.core.clients.proxy_websocket import (
     UpstreamWebSocketTransportError,
     filter_inbound_websocket_headers,
     is_account_neutral_websocket_error_code,
+    is_upstream_message_too_big_close_code,
     normalize_native_websocket_failure_phase,
 )
 from app.core.clock import Clock, Scheduler, clock_for, scheduler_for
@@ -295,6 +296,9 @@ from app.modules.proxy._service.http_bridge.helpers import (
 from app.modules.proxy._service.http_bridge.request_submit import (
     _text_with_account_installation_id as _text_with_account_installation_id,
 )
+from app.modules.proxy._service.http_bridge.upstream_events import (
+    _enqueue_http_bridge_event,
+)
 from app.modules.proxy._service.observability import (
     _hash_identifier as _hash_identifier,
 )
@@ -338,6 +342,7 @@ from app.modules.proxy._service.support import (
     _MODEL_OUTPUT_EVENT_TYPES,
     _REQUEST_TRANSPORT_HTTP,
     _REQUEST_TRANSPORT_WEBSOCKET,
+    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _clear_websocket_precreated_replay_fallback,
@@ -1287,6 +1292,14 @@ async def _process_upstream_websocket_transport_end(
     replay_refusal_reasons: list[str] = []
     replay_request_state = None
     message_error_code = getattr(message, "error_code", None)
+    payload_too_large_close = is_upstream_message_too_big_close_code(message.close_code)
+    if payload_too_large_close:
+        message_error_code = "payload_too_large"
+        for state in reader_owned:
+            if state.error_code_override == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE:
+                # This fallback describes the previous attempt, before the
+                # replacement socket explicitly rejected the message size.
+                _clear_websocket_request_error_overrides(state)
     # A classified local transport failure says nothing about whether an
     # already-sent response.create was accepted. Keep it account-neutral and
     # terminal: replay here could duplicate work, billing, or tool side effects.
@@ -1294,7 +1307,7 @@ async def _process_upstream_websocket_transport_end(
     if account_neutral:
         if any(state.last_downstream_sequence_number is not None for state in reader_owned):
             replay_refusal_reasons.append("sequenced_downstream_frame")
-    else:
+    elif not payload_too_large_close:
         replay_request_state = await _pop_replayable_precreated_websocket_request_state(
             reader_owned,
             pending_lock=anyio.Lock(),
@@ -1338,13 +1351,17 @@ async def _process_upstream_websocket_transport_end(
         pending_requests=reader_owned,
         pending_lock=anyio.Lock(),
         error_code=message_error_code or "stream_incomplete",
-        error_message=_upstream_websocket_disconnect_message(message),
+        error_message=(
+            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+            if payload_too_large_close
+            else _upstream_websocket_disconnect_message(message)
+        ),
         api_key=api_key,
         websocket=websocket,
         client_send_lock=client_send_lock,
         response_create_gate=response_create_gate,
         downstream_activity=downstream_activity,
-        penalize_account=not account_neutral,
+        penalize_account=not account_neutral and not payload_too_large_close,
         suppress_sequenced_downstream_errors=sequenced_downstream_replay_refused,
     )
     # A terminal receive can race the outer session cleanup, especially when
@@ -4647,6 +4664,7 @@ class _WebSocketMixin:
                 failure_class=failure_class,
                 downstream_visible=False,
                 candidates_remaining=candidates_remaining,
+                owner_bound=require_preferred_account or request_state.replay_required_account_id is not None,
             )
         else:
             action = "surface"
@@ -6907,6 +6925,7 @@ class _WebSocketMixin:
                         account=account,
                         account_id_value=account_id_value,
                         remaining=remaining,
+                        pending_lock=pending_lock,
                         error_code=error_code,
                         error_message=error_message,
                         api_key=api_key,
@@ -6952,6 +6971,7 @@ class _WebSocketMixin:
         account: Account | None,
         account_id_value: str | None,
         remaining: list[_WebSocketRequestState],
+        pending_lock: anyio.Lock,
         error_code: str,
         error_message: str,
         api_key: ApiKeyData | None,
@@ -7024,6 +7044,13 @@ class _WebSocketMixin:
                 error_type=request_error_type,
                 error_param=request_error_param,
             )
+            if request_error_code == "payload_too_large":
+                if request_state.error_http_status_override is None:
+                    request_state.error_http_status_override = 400
+                if request_state.error_type_override is None:
+                    request_error_type = "invalid_request_error"
+                if request_state.error_param_override is None:
+                    request_error_param = "input"
             if index == last_index:
                 try:
                     _facade()._maybe_dump_oversized_response_create_request(
@@ -7055,20 +7082,76 @@ class _WebSocketMixin:
                         request_state.request_log_id or request_state.request_id,
                         exc_info=True,
                     )
-            if request_state.event_queue is not None:
-                try:
-                    await request_state.event_queue.put(
-                        format_sse_event(
-                            response_failed_event(
-                                request_error_code,
-                                request_error_message,
-                                error_type=request_error_type,
-                                response_id=_websocket_downstream_response_id(request_state),
-                                error_param=request_error_param,
-                            )
+            terminal_event = format_sse_event(
+                response_failed_event(
+                    request_error_code,
+                    request_error_message,
+                    error_type=request_error_type,
+                    response_id=_websocket_downstream_response_id(request_state),
+                    error_param=request_error_param,
+                )
+            )
+            # A liveness claimant revokes pre-consumer sibling queues while it
+            # still owns the pending lock.  Their terminal publication is
+            # non-blocking, so keep that publication and the discard decision
+            # in the same critical section.  This prevents a sibling revoke
+            # from landing between the snapshot and a second lock acquisition,
+            # where ``terminal_pending`` would otherwise hide the revocation
+            # and leak the queue's unread byte reservation.
+            async with pending_lock:
+                event_queue = request_state.event_queue
+                event_queue_consumer_started = getattr(request_state, "event_queue_consumer_started", False)
+                revoked_before_terminal = request_state.event_queue_revoked.is_set()
+                if event_queue is not None and not event_queue_consumer_started:
+                    try:
+                        await _enqueue_http_bridge_event(
+                            request_state,
+                            event_queue,
+                            terminal_event,
+                            terminal=True,
+                            scheduler=scheduler_for(self),
+                            clock=clock_for(self),
+                        )
+                    except Exception:
+                        _facade().logger.warning(
+                            "Failed to publish websocket terminal queue event during cleanup request_id=%s",
+                            request_state.request_log_id or request_state.request_id,
+                            exc_info=True,
+                        )
+                    queue_budget_exceeded = getattr(event_queue, "budget_exceeded", None)
+                    terminal_budget_exceeded = bool(getattr(event_queue, "terminal_budget_exceeded", False))
+                    discard_revoked_preconsumer = (
+                        request_state.event_queue is event_queue
+                        and not getattr(request_state, "event_queue_consumer_started", False)
+                        and not getattr(request_state, "event_queue_consumer_attaching", False)
+                        and not terminal_budget_exceeded
+                        and (
+                            revoked_before_terminal
+                            or (queue_budget_exceeded is not None and queue_budget_exceeded.is_set())
                         )
                     )
-                    await request_state.event_queue.put(None)
+                    if discard_revoked_preconsumer:
+                        request_state.event_queue = None
+                        request_state.event_queue_revoked.set()
+                        discard = getattr(event_queue, "discard", None)
+                        if callable(discard):
+                            discard()
+
+            # Attached queues retain their buffered events for the active
+            # consumer. Route terminal failure through _enqueue_http_bridge_event
+            # so a full queue still publishes out of band without blocking
+            # lifecycle ownership while an expired deadline turns into
+            # request_timeout just like pre-consumer queues.
+            if event_queue is not None and event_queue_consumer_started:
+                try:
+                    await _enqueue_http_bridge_event(
+                        request_state,
+                        event_queue,
+                        terminal_event,
+                        terminal=True,
+                        scheduler=scheduler_for(self),
+                        clock=clock_for(self),
+                    )
                 except Exception:
                     _facade().logger.warning(
                         "Failed to publish websocket terminal queue event during cleanup request_id=%s",
